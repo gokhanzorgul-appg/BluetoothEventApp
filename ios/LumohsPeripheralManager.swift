@@ -38,6 +38,8 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
   // State
   private var isAdvertising = false
   private var subscribedCentrals: Set<CBCentral> = []
+  private var connectedCentrals: Set<CBCentral> = []
+  private var centralSubscriptionCount: [String: Int] = [:]
   
   override init() {
     super.init()
@@ -60,7 +62,9 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       "onSubscribed",
       "onUnsubscribed",
       "onReadRequest",
-      "onWriteRequest"
+      "onWriteRequest",
+      "onDeviceConnected",
+      "onDeviceDisconnected"
     ]
   }
   
@@ -191,18 +195,51 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
                         didSubscribeTo characteristic: CBCharacteristic) {
     subscribedCentrals.insert(central)
     
+    let centralId = central.identifier.uuidString
+    let currentCount = centralSubscriptionCount[centralId] ?? 0
+    centralSubscriptionCount[centralId] = currentCount + 1
+    
+    // First subscription means device connected
+    if currentCount == 0 {
+      connectedCentrals.insert(central)
+      sendEvent(withName: "onDeviceConnected", body: [
+        "deviceId": centralId,
+        "status": 0,
+        "state": 2  // STATE_CONNECTED
+      ])
+    }
+    
     sendEvent(withName: "onSubscribed", body: [
-      "centralId": central.identifier.uuidString,
+      "centralId": centralId,
       "characteristicUUID": characteristic.uuid.uuidString
     ])
   }
   
   func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, 
                         didUnsubscribeFrom characteristic: CBCharacteristic) {
-    subscribedCentrals.remove(central)
+    let centralId = central.identifier.uuidString
+    let currentCount = centralSubscriptionCount[centralId] ?? 0
+    let newCount = max(0, currentCount - 1)
+    
+    if newCount > 0 {
+      centralSubscriptionCount[centralId] = newCount
+    } else {
+      centralSubscriptionCount.removeValue(forKey: centralId)
+      subscribedCentrals.remove(central)
+      
+      // No more subscriptions for this central, consider it disconnected
+      if connectedCentrals.contains(central) {
+        connectedCentrals.remove(central)
+        sendEvent(withName: "onDeviceDisconnected", body: [
+          "deviceId": centralId,
+          "status": 0,
+          "state": 0  // STATE_DISCONNECTED
+        ])
+      }
+    }
     
     sendEvent(withName: "onUnsubscribed", body: [
-      "centralId": central.identifier.uuidString,
+      "centralId": centralId,
       "characteristicUUID": characteristic.uuid.uuidString
     ])
   }

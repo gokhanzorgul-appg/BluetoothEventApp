@@ -21,12 +21,14 @@ import nativeLumohsPeripheral from './NativeLumohsPeripheral';
 class LumohsPeripheralService {
   private deviceName: string;
   private isAdvertising: boolean = false;
+  private isClientConnected: boolean = false;
   private batteryLevel: number = 100;
   private currentSessionId: number = 0;
   private sessionStartTime: number = 0;
   private eventLog: EventLogEntry[] = [];
   private lightStatus: number = 0x0000; // All LEDs off by default
   private sessionInterval: NodeJS.Timeout | null = null;
+  private reconnectTimeout: NodeJS.Timeout | null = null;
 
   // Event listeners for characteristic updates
   private listeners: Map<string, Set<(data: any) => void>> = new Map();
@@ -55,6 +57,13 @@ class LumohsPeripheralService {
    */
   isDeviceAdvertising(): boolean {
     return this.isAdvertising;
+  }
+
+  /**
+   * Check if client is connected
+   */
+  isDeviceConnected(): boolean {
+    return this.isClientConnected;
   }
 
   /**
@@ -337,6 +346,34 @@ class LumohsPeripheralService {
   }
   
   /**
+   * Auto-restart advertising after client disconnects
+   */
+  private async autoRestartAdvertising(): Promise<void> {
+    // Clear any existing reconnect timeout
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+
+    console.warn('🔄 [Lumohs Peripheral] Client disconnected, restarting advertising in 2 seconds...');
+    this.emit('waitingForClient', { isWaiting: true });
+
+    this.reconnectTimeout = setTimeout(async () => {
+      try {
+        if (!this.isClientConnected && !this.isAdvertising) {
+          console.warn('🔄 [Lumohs Peripheral] Restarting advertising...');
+          await this.startAdvertising();
+          console.warn('✅ [Lumohs Peripheral] Advertising restarted successfully');
+        }
+      } catch (error) {
+        console.error('❌ [Lumohs Peripheral] Failed to restart advertising:', error);
+        // Retry after another delay
+        setTimeout(() => this.autoRestartAdvertising(), 5000);
+      }
+    }, 2000);
+  }
+
+  /**
    * Setup native event listeners
    */
   private setupNativeListeners(): void {
@@ -352,18 +389,52 @@ class LumohsPeripheralService {
       if (data.deviceName) {
         this.deviceName = data.deviceName;
       }
+      this.isAdvertising = true;
+      this.emit('advertisingStarted', { deviceName: this.deviceName });
+    });
+
+    nativeLumohsPeripheral.addEventListener('onAdvertisingStopped', (data) => {
+      console.warn('🛑 [Native] Advertising stopped:', data);
+      this.isAdvertising = false;
+      this.emit('advertisingStopped', {});
+    });
+    
+    nativeLumohsPeripheral.addEventListener('onDeviceConnected', (data) => {
+      console.warn('✅ [Native] Client connected:', data);
+      this.isClientConnected = true;
+      nativeLumohsPeripheral.setConnectionStatus(true);
+      
+      // Stop advertising when client connects
+      this.isAdvertising = false;
+      
+      this.emit('clientConnected', { deviceId: data.deviceId });
+      this.emit('waitingForClient', { isWaiting: false });
+    });
+
+    nativeLumohsPeripheral.addEventListener('onDeviceDisconnected', (data) => {
+      console.warn('⚠️ [Native] Client disconnected:', data);
+      this.isClientConnected = false;
+      nativeLumohsPeripheral.setConnectionStatus(false);
+      
+      this.emit('clientDisconnected', { deviceId: data.deviceId });
+      
+      // Auto-restart advertising when client disconnects
+      this.autoRestartAdvertising();
     });
     
     nativeLumohsPeripheral.addEventListener('onSubscribed', (data) => {
-      console.warn('🔔 [Native] Client subscribed:', data);
+      console.warn('🔔 [Native] Client subscribed to characteristic:', data);
+      this.emit('characteristicSubscribed', data);
     });
     
     nativeLumohsPeripheral.addEventListener('onUnsubscribed', (data) => {
-      console.warn('🔕 [Native] Client unsubscribed:', data);
+      console.warn('🔕 [Native] Client unsubscribed from characteristic:', data);
+      this.emit('characteristicUnsubscribed', data);
     });
     
     nativeLumohsPeripheral.addEventListener('onWriteRequest', (data) => {
       console.warn('✍️ [Native] Write request:', data);
+      this.emit('writeRequest', data);
       // Handle write requests from clients
     });
   }
@@ -401,7 +472,14 @@ class LumohsPeripheralService {
   destroy(): void {
     if (this.sessionInterval) {
       clearInterval(this.sessionInterval);
+      this.sessionInterval = null;
     }
+    
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+    
     this.listeners.clear();
     
     // Clean up native listeners

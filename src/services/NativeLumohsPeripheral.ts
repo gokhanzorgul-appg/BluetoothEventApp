@@ -24,12 +24,13 @@ export interface NativePeripheralEvents {
   onUnsubscribed: (data: { centralId?: string; characteristicUUID: string }) => void;
   onReadRequest: (data: { characteristicUUID: string }) => void;
   onWriteRequest: (data: { characteristicUUID: string; value: string }) => void;
-  onDeviceConnected?: (data: { deviceId: string; status: number; state: number }) => void;
-  onDeviceDisconnected?: (data: { deviceId: string; status: number; state: number }) => void;
+  onDeviceConnected: (data: { deviceId?: string; status?: number; state?: number }) => void;
+  onDeviceDisconnected: (data: { deviceId?: string; status?: number; state?: number }) => void;
 }
 
 class NativeLumohsPeripheral {
   private eventSubscriptions: Map<string, any> = new Map();
+  private isClientConnected: boolean = false;
 
   /**
    * Get device name
@@ -138,6 +139,20 @@ class NativeLumohsPeripheral {
    */
   getPlatform(): string {
     return Platform.OS;
+  }
+
+  /**
+   * Check if client is connected
+   */
+  isConnected(): boolean {
+    return this.isClientConnected;
+  }
+
+  /**
+   * Set client connection status (internal use)
+   */
+  setConnectionStatus(connected: boolean): void {
+    this.isClientConnected = connected;
   }
 }
 

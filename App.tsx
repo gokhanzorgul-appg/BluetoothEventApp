@@ -1,6 +1,6 @@
 /**
- * Lumohs BLE Peripheral Simulator
- * Simulates a Lumohs BLE device for React Native app testing
+ * Simple BLE Peripheral
+ * Broadcasts device name, battery level, and software version
  * @format
  */
 
@@ -18,36 +18,23 @@ import {
   PermissionsAndroid,
 } from 'react-native';
 import lumohsPeripheral from './src/services/LumohsPeripheralService';
-import {
-  LED_TARGETS,
-  createLightCommand,
-  getLEDTargetName,
-  parseLightCommand,
-} from './src/constants/LumohsGATT';
 
 function App(): React.JSX.Element {
   const [isAdvertising, setIsAdvertising] = useState<boolean>(false);
+  const [isConnected, setIsConnected] = useState<boolean>(false);
+  const [isWaitingForClient, setIsWaitingForClient] = useState<boolean>(false);
   const [batteryLevel, setBatteryLevel] = useState<number>(100);
   const [deviceInfo, setDeviceInfo] = useState(lumohsPeripheral.getDeviceInfo());
-  const [isSessionActive, setIsSessionActive] = useState<boolean>(false);
-  const [lightStatus, setLightStatus] = useState<number>(0x0000);
   const [eventLog, setEventLog] = useState<string[]>([]);
-  const [redBrightness, setRedBrightness] = useState<number>(0);
-  const [greenBrightness, setGreenBrightness] = useState<number>(0);
-  const [blueBrightness, setBlueBrightness] = useState<number>(0);
-  const [whiteBrightness, setWhiteBrightness] = useState<number>(0);
 
   useEffect(() => {
-    console.warn('=======================================');
-    console.warn('[App] INITIALIZING BLUETOOTH EVENT APP');
-    console.warn('=======================================');
+    console.log('[App] Initializing BLE Peripheral');
     requestPermissions();
     setupListeners();
     
-    // Log initial state
     const deviceInfo = lumohsPeripheral.getDeviceInfo();
-    console.warn('[App] Device ready:', deviceInfo.deviceName);
-    addLog(`📱 Cihaz hazır: ${deviceInfo.deviceName}`);
+    console.log('[App] Device ready:', deviceInfo.deviceName);
+    addLog(`Device ready: ${deviceInfo.deviceName}`);
 
     return () => {
       console.log('[App] Cleaning up...');
@@ -56,42 +43,79 @@ function App(): React.JSX.Element {
   }, []);
 
   const requestPermissions = async () => {
-    if (Platform.OS === 'android') {
-      if (Platform.Version >= 31) {
-        const granted = await PermissionsAndroid.requestMultiple([
-          PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
-          PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
-          PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE,
-          PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
-        ]);
+    try {
+      if (Platform.OS === 'android') {
+        if (Platform.Version >= 31) {
+          const granted = await PermissionsAndroid.requestMultiple([
+            PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
+            PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+            PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE,
+            PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+          ]);
 
-        const allGranted = Object.values(granted).every(
-          (status) => status === PermissionsAndroid.RESULTS.GRANTED
-        );
+          const allGranted = Object.values(granted).every(
+            (status) => status === PermissionsAndroid.RESULTS.GRANTED
+          );
 
-        if (!allGranted) {
-          Alert.alert('İzin Hatası', 'Bluetooth kullanımı için gerekli izinler verilmedi.');
+          if (!allGranted) {
+            Alert.alert('İzin Hatası', 'Bluetooth kullanımı için gerekli izinler verilmedi.');
+          }
         }
       }
+      console.log('[App] Permissions requested');
+    } catch (error) {
+      console.error('[App] Permission request error:', error);
+      Alert.alert('Permission Error', String(error));
     }
   };
 
   const setupListeners = () => {
-    lumohsPeripheral.on('characteristicUpdate', (data) => {
-      const charShort = data.characteristic.substring(0, 8);
-      console.log('[App] Characteristic Update:', charShort, data.data);
-      // Don't log every update to avoid spam
-    });
+    try {
+      lumohsPeripheral.on('advertisingStarted', (data) => {
+        console.log('[App] Advertising started:', data);
+        setIsAdvertising(true);
+        setIsWaitingForClient(true);
+        addLog(`📡 Yayın başlatıldı - Client bekleniyor...`);
+      });
 
-    lumohsPeripheral.on('advertisingStarted', (data) => {
-      console.log('[App] Advertising started:', data);
-      setIsAdvertising(true);
-    });
+      lumohsPeripheral.on('advertisingStopped', () => {
+        console.log('[App] Advertising stopped');
+        setIsAdvertising(false);
+        setIsWaitingForClient(false);
+        addLog(`🛑 Yayın durduruldu`);
+      });
 
-    lumohsPeripheral.on('advertisingStopped', () => {
-      console.log('[App] Advertising stopped');
-      setIsAdvertising(false);
-    });
+      lumohsPeripheral.on('clientConnected', (data) => {
+        console.log('[App] Client connected:', data);
+        setIsConnected(true);
+        setIsAdvertising(false);
+        setIsWaitingForClient(false);
+        addLog(`✅ Client bağlandı!`);
+      });
+
+      lumohsPeripheral.on('clientDisconnected', (data) => {
+        console.log('[App] Client disconnected:', data);
+        setIsConnected(false);
+        addLog(`⚠️ Client bağlantısı koptu`);
+      });
+
+      lumohsPeripheral.on('waitingForClient', (data) => {
+        console.log('[App] Waiting for client:', data);
+        setIsWaitingForClient(data.isWaiting);
+        if (data.isWaiting) {
+          addLog(`🔄 Yeniden bağlantı için hazırlanıyor...`);
+        }
+      });
+
+      lumohsPeripheral.on('batteryLevelChanged', (data) => {
+        addLog(`🔋 Batarya: ${data.level}%`);
+      });
+      
+      console.log('[App] Event listeners setup complete');
+    } catch (error) {
+      console.error('[App] Setup listeners error:', error);
+      throw error;
+    }
   };
 
   const addLog = (message: string) => {
@@ -103,84 +127,51 @@ function App(): React.JSX.Element {
   const toggleAdvertising = async () => {
     try {
       if (isAdvertising) {
-        addLog('⏹️ Advertising durduruluyor...');
+        addLog('Stopping advertising...');
         await lumohsPeripheral.stopAdvertising();
-        addLog('✅ Advertising durduruldu');
+        addLog('Advertising stopped');
       } else {
-        addLog('📡 Advertising başlatılıyor...');
+        addLog('Starting advertising...');
         await lumohsPeripheral.startAdvertising();
         const deviceInfo = lumohsPeripheral.getDeviceInfo();
-        addLog(`✅ Advertising başlatıldı: ${deviceInfo.deviceName}`);
+        addLog(`Advertising started: ${deviceInfo.deviceName}`);
       }
     } catch (error: any) {
+      console.log("CATCH E DUSTU", error.message)
       const errorMsg = error?.message || String(error);
-      addLog(`❌ Hata: ${errorMsg}`);
-      Alert.alert('Hata', 'Advertising durumu değiştirilemedi: ' + errorMsg);
+      addLog(`Error: ${errorMsg}`);
+      Alert.alert('Error', 'Failed to change advertising state: ' + errorMsg);
       console.error('[App] Advertising error:', error);
     }
   };
 
-  const handlePowerToggle = () => {
-    const newState = !isAdvertising ? 1 : 0;
-    lumohsPeripheral.handlePowerCommand(newState);
-    addLog(`⚡ Power ${newState === 1 ? 'ON' : 'OFF'} komutu gönderildi`);
-  };
-
-  const handleLightControl = (target: number, brightness: number) => {
-    const command = createLightCommand(target, brightness);
-    lumohsPeripheral.handleLightCommand(command);
-    setLightStatus(command);
-    
-    const targetName = getLEDTargetName(target);
-    addLog(`💡 ${targetName} LED: ${brightness}%`);
-    
-    // Update individual brightness states
-    if (target === LED_TARGETS.RED) setRedBrightness(brightness);
-    if (target === LED_TARGETS.GREEN) setGreenBrightness(brightness);
-    if (target === LED_TARGETS.BLUE) setBlueBrightness(brightness);
-    if (target === LED_TARGETS.WHITE) setWhiteBrightness(brightness);
-  };
-
-  const handleAllLEDsOff = () => {
-    lumohsPeripheral.handleLightCommand(0x0000);
-    setLightStatus(0x0000);
-    setRedBrightness(0);
-    setGreenBrightness(0);
-    setBlueBrightness(0);
-    setWhiteBrightness(0);
-    addLog('🔴 Tüm LED\'ler kapatıldı');
-  };
-
-  const handleSessionControl = () => {
-    if (isSessionActive) {
-      lumohsPeripheral.stopSession();
-      setIsSessionActive(false);
-      addLog('⏹️ Session durduruldu');
-    } else {
-      lumohsPeripheral.startSession();
-      setIsSessionActive(true);
-      addLog('▶️ Session başlatıldı');
+  const simulateBatteryDrain = async () => {
+    try {
+      const newLevel = Math.max(0, batteryLevel - 10);
+      console.log(`[App] Draining battery: ${batteryLevel}% → ${newLevel}%`);
+      setBatteryLevel(newLevel);
+      await lumohsPeripheral.setBatteryLevel(newLevel);
+      addLog(`Battery drained to ${newLevel}%`);
+    } catch (error: any) {
+      const errorMsg = error?.message || String(error);
+      console.error('[App] Battery drain error:', error);
+      Alert.alert('Battery Drain Error', errorMsg);
+      addLog(`ERROR: Battery drain failed - ${errorMsg}`);
     }
   };
 
-  const handleButtonPress = (buttonId: number) => {
-    lumohsPeripheral.sendButtonPress(buttonId);
-    addLog(`🔘 Button ${buttonId} pressed event gönderildi`);
-  };
-
-  const simulateBatteryDrain = () => {
-    const newLevel = Math.max(0, batteryLevel - 10);
-    console.warn(`🔋 [App] Draining battery: ${batteryLevel}% → ${newLevel}%`);
-    setBatteryLevel(newLevel);
-    lumohsPeripheral.setBatteryLevel(newLevel);
-    addLog(`🔋 Batarya seviyesi: ${newLevel}%`);
-  };
-
-  const resetBattery = () => {
-    console.warn(`🔋 [App] Resetting battery: ${batteryLevel}% → 100%`);
-    setBatteryLevel(100);
-    lumohsPeripheral.setBatteryLevel(100);
-    addLog('🔋 Batarya sıfırlandı: 100%');
+  const resetBattery = async () => {
+    try {
+      console.log(`[App] Resetting battery: ${batteryLevel}% → 100%`);
+      setBatteryLevel(100);
+      await lumohsPeripheral.setBatteryLevel(100);
+      addLog('Battery reset to 100%');
+    } catch (error: any) {
+      const errorMsg = error?.message || String(error);
+      console.error('[App] Battery reset error:', error);
+      Alert.alert('Battery Reset Error', errorMsg);
+      addLog(`ERROR: Battery reset failed - ${errorMsg}`);
+    }
   };
 
   return (
@@ -188,37 +179,45 @@ function App(): React.JSX.Element {
       <StatusBar barStyle="light-content" backgroundColor="#2c3e50" />
       
       <View style={styles.header}>
-        <Text style={styles.headerTitle}>Lumohs BLE Simulator</Text>
+        <Text style={styles.headerTitle}>BLE Peripheral</Text>
         <Text style={styles.headerSubtitle}>{deviceInfo.deviceName}</Text>
         <Text style={styles.headerInfo}>
-          {deviceInfo.manufacturer} • {deviceInfo.model}
+          {deviceInfo.manufacturer}
         </Text>
       </View>
 
       {/* Status Card */}
       <View style={styles.statusCard}>
         <View style={styles.statusRow}>
-          <Text style={styles.statusLabel}>Advertising:</Text>
+          <Text style={styles.statusLabel}>Bluetooth:</Text>
           <View
             style={[
               styles.statusBadge,
-              isAdvertising ? styles.statusActive : styles.statusInactive,
+              isAdvertising || isConnected ? styles.statusActive : styles.statusInactive,
             ]}>
             <Text style={styles.statusBadgeText}>
-              {isAdvertising ? 'Aktif' : 'Pasif'}
+              {isAdvertising || isConnected ? '✓ Aktif' : '✗ Kapalı'}
             </Text>
           </View>
         </View>
 
         <View style={styles.statusRow}>
-          <Text style={styles.statusLabel}>Session:</Text>
+          <Text style={styles.statusLabel}>Client Durumu:</Text>
           <View
             style={[
               styles.statusBadge,
-              isSessionActive ? styles.statusActive : styles.statusInactive,
+              isConnected 
+                ? styles.statusConnected 
+                : isWaitingForClient 
+                ? styles.statusWaiting 
+                : styles.statusInactive,
             ]}>
             <Text style={styles.statusBadgeText}>
-              {isSessionActive ? 'Çalışıyor' : 'Durduruldu'}
+              {isConnected 
+                ? '✓ Bağlı' 
+                : isWaitingForClient 
+                ? '⏳ Bekleniyor' 
+                : '✗ Bağlı Değil'}
             </Text>
           </View>
         </View>
@@ -230,14 +229,35 @@ function App(): React.JSX.Element {
               styles.statusBadge,
               batteryLevel > 50 ? styles.statusActive : styles.statusWarning,
             ]}>
-            <Text style={styles.statusBadgeText}>{batteryLevel}%</Text>
+            <Text style={styles.statusBadgeText}>🔋 {batteryLevel}%</Text>
           </View>
         </View>
       </View>
 
       <ScrollView style={styles.content}>
-        {/* Device Control */}
-        <Text style={styles.sectionTitle}>Cihaz Kontrolü</Text>
+        {/* Device Information */}
+        <Text style={styles.sectionTitle}>Device Information</Text>
+        <View style={styles.infoCard}>
+          <View style={styles.infoRow}>
+            <Text style={styles.infoLabel}>Name:</Text>
+            <Text style={styles.infoValue}>{deviceInfo.deviceName}</Text>
+          </View>
+          <View style={styles.infoRow}>
+            <Text style={styles.infoLabel}>Model:</Text>
+            <Text style={styles.infoValue}>{deviceInfo.model}</Text>
+          </View>
+          <View style={styles.infoRow}>
+            <Text style={styles.infoLabel}>Software:</Text>
+            <Text style={styles.infoValue}>{deviceInfo.software}</Text>
+          </View>
+          <View style={styles.infoRow}>
+            <Text style={styles.infoLabel}>Hardware:</Text>
+            <Text style={styles.infoValue}>{deviceInfo.hardware}</Text>
+          </View>
+        </View>
+
+        {/* Advertising Control */}
+        <Text style={styles.sectionTitle}>Advertising Control</Text>
 
         <TouchableOpacity
           style={[
@@ -246,167 +266,31 @@ function App(): React.JSX.Element {
           ]}
           onPress={toggleAdvertising}>
           <Text style={styles.buttonText}>
-            {isAdvertising ? '📡 Advertising Durdur' : '📡 Advertising Başlat'}
+            {isAdvertising ? 'Stop Advertising' : 'Start Advertising'}
           </Text>
         </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.button, styles.buttonPrimary]}
-          onPress={handlePowerToggle}>
-          <Text style={styles.buttonText}>⚡ Power Toggle</Text>
-        </TouchableOpacity>
-
-        {/* LED Controls */}
-        <Text style={styles.sectionTitle}>LED Kontrolleri</Text>
-
-        <TouchableOpacity
-          style={[styles.button, styles.buttonDanger]}
-          onPress={handleAllLEDsOff}>
-          <Text style={styles.buttonText}>🔴 Tüm LED'leri Kapat</Text>
-        </TouchableOpacity>
-
-        <View style={styles.ledControlsGrid}>
-          <View style={styles.ledControl}>
-            <Text style={styles.ledLabel}>🔴 Red ({redBrightness}%)</Text>
-            <View style={styles.ledButtons}>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonRed]}
-                onPress={() => handleLightControl(LED_TARGETS.RED, 25)}>
-                <Text style={styles.buttonSmallText}>25%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonRed]}
-                onPress={() => handleLightControl(LED_TARGETS.RED, 50)}>
-                <Text style={styles.buttonSmallText}>50%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonRed]}
-                onPress={() => handleLightControl(LED_TARGETS.RED, 100)}>
-                <Text style={styles.buttonSmallText}>100%</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          <View style={styles.ledControl}>
-            <Text style={styles.ledLabel}>🟢 Green ({greenBrightness}%)</Text>
-            <View style={styles.ledButtons}>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonGreen]}
-                onPress={() => handleLightControl(LED_TARGETS.GREEN, 25)}>
-                <Text style={styles.buttonSmallText}>25%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonGreen]}
-                onPress={() => handleLightControl(LED_TARGETS.GREEN, 50)}>
-                <Text style={styles.buttonSmallText}>50%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonGreen]}
-                onPress={() => handleLightControl(LED_TARGETS.GREEN, 100)}>
-                <Text style={styles.buttonSmallText}>100%</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          <View style={styles.ledControl}>
-            <Text style={styles.ledLabel}>🔵 Blue ({blueBrightness}%)</Text>
-            <View style={styles.ledButtons}>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonBlue]}
-                onPress={() => handleLightControl(LED_TARGETS.BLUE, 25)}>
-                <Text style={styles.buttonSmallText}>25%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonBlue]}
-                onPress={() => handleLightControl(LED_TARGETS.BLUE, 50)}>
-                <Text style={styles.buttonSmallText}>50%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonBlue]}
-                onPress={() => handleLightControl(LED_TARGETS.BLUE, 100)}>
-                <Text style={styles.buttonSmallText}>100%</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          <View style={styles.ledControl}>
-            <Text style={styles.ledLabel}>⚪ White ({whiteBrightness}%)</Text>
-            <View style={styles.ledButtons}>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonWhite]}
-                onPress={() => handleLightControl(LED_TARGETS.WHITE, 25)}>
-                <Text style={[styles.buttonSmallText, styles.textDark]}>25%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonWhite]}
-                onPress={() => handleLightControl(LED_TARGETS.WHITE, 50)}>
-                <Text style={[styles.buttonSmallText, styles.textDark]}>50%</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.buttonSmall, styles.buttonWhite]}
-                onPress={() => handleLightControl(LED_TARGETS.WHITE, 100)}>
-                <Text style={[styles.buttonSmallText, styles.textDark]}>100%</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-
-        {/* Session Control */}
-        <Text style={styles.sectionTitle}>Session Kontrolü</Text>
-
-        <TouchableOpacity
-          style={[
-            styles.button,
-            isSessionActive ? styles.buttonDanger : styles.buttonSuccess,
-          ]}
-          onPress={handleSessionControl}>
-          <Text style={styles.buttonText}>
-            {isSessionActive ? '⏹️ Session Durdur' : '▶️ Session Başlat'}
-          </Text>
-        </TouchableOpacity>
-
-        {/* Event Markers */}
-        <Text style={styles.sectionTitle}>Event Marker'lar</Text>
-
-        <View style={styles.buttonRow}>
-          <TouchableOpacity
-            style={[styles.button, styles.buttonSmall]}
-            onPress={() => handleButtonPress(1)}>
-            <Text style={styles.buttonText}>Button 1</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.button, styles.buttonSmall]}
-            onPress={() => handleButtonPress(2)}>
-            <Text style={styles.buttonText}>Button 2</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.button, styles.buttonSmall]}
-            onPress={() => handleButtonPress(3)}>
-            <Text style={styles.buttonText}>Button 3</Text>
-          </TouchableOpacity>
-        </View>
 
         {/* Battery Simulation */}
-        <Text style={styles.sectionTitle}>Batarya Simülasyonu</Text>
+        <Text style={styles.sectionTitle}>Battery Simulation</Text>
 
         <View style={styles.buttonRow}>
           <TouchableOpacity
             style={[styles.button, styles.buttonSmall, styles.buttonWarning]}
             onPress={simulateBatteryDrain}>
-            <Text style={styles.buttonText}>🔋 -10%</Text>
+            <Text style={styles.buttonText}>Drain -10%</Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={[styles.button, styles.buttonSmall, styles.buttonSuccess]}
             onPress={resetBattery}>
-            <Text style={styles.buttonText}>🔋 Reset</Text>
+            <Text style={styles.buttonText}>Reset 100%</Text>
           </TouchableOpacity>
         </View>
 
         {/* Event Log */}
-        <Text style={styles.sectionTitle}>Event Geçmişi</Text>
+        <Text style={styles.sectionTitle}>Event Log</Text>
         <View style={styles.logContainer}>
           {eventLog.length === 0 ? (
-            <Text style={styles.logEmpty}>Henüz event gönderilmedi</Text>
+            <Text style={styles.logEmpty}>No events yet</Text>
           ) : (
             eventLog.map((log, index) => (
               <Text key={index} style={styles.logText}>
@@ -417,13 +301,14 @@ function App(): React.JSX.Element {
         </View>
 
         <View style={styles.infoBox}>
-          <Text style={styles.infoTitle}>ℹ️ Nasıl Kullanılır?</Text>
+          <Text style={styles.infoTitle}>Nasıl Kullanılır</Text>
           <Text style={styles.infoText}>
-            1. "Advertising Başlat" butonuna tıklayın{'\n'}
-            2. Başka bir RN uygulamasından bu cihazı tarayın{'\n'}
+            1. "Start Advertising" butonuna basın{'\n'}
+            2. Client uygulamanızdan bu cihazı tarayın{'\n'}
             3. Cihaz adı: {deviceInfo.deviceName}{'\n'}
-            4. Butonlarla event'leri tetikleyin{'\n'}
-            5. Diğer uygulamada event'leri dinleyin
+            4. Client bağlandığında durum otomatik güncellenecek{'\n'}
+            5. Client bağlantısı koptuğunda otomatik tekrar yayın başlar{'\n'}
+            6. Batarya butonları ile batarya seviyesini simüle edebilirsiniz
           </Text>
         </View>
       </ScrollView>
@@ -472,7 +357,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 12,
+    marginBottom: 8,
   },
   statusLabel: {
     fontSize: 16,
@@ -492,6 +377,12 @@ const styles = StyleSheet.create({
   statusActive: {
     backgroundColor: '#27ae60',
   },
+  statusConnected: {
+    backgroundColor: '#2ecc71',
+  },
+  statusWaiting: {
+    backgroundColor: '#3498db',
+  },
   statusInactive: {
     backgroundColor: '#95a5a6',
   },
@@ -509,6 +400,34 @@ const styles = StyleSheet.create({
     marginBottom: 12,
     marginTop: 16,
   },
+  infoCard: {
+    backgroundColor: '#ffffff',
+    padding: 16,
+    borderRadius: 8,
+    marginBottom: 12,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.1,
+    shadowRadius: 2,
+    elevation: 2,
+  },
+  infoRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: '#ecf0f1',
+  },
+  infoLabel: {
+    fontSize: 14,
+    color: '#7f8c8d',
+    fontWeight: '500',
+  },
+  infoValue: {
+    fontSize: 14,
+    color: '#2c3e50',
+    fontWeight: '600',
+  },
   button: {
     backgroundColor: '#3498db',
     padding: 16,
@@ -521,9 +440,6 @@ const styles = StyleSheet.create({
   },
   buttonSuccess: {
     backgroundColor: '#27ae60',
-  },
-  buttonDanger: {
-    backgroundColor: '#e74c3c',
   },
   buttonWarning: {
     backgroundColor: '#f39c12',
@@ -546,51 +462,13 @@ const styles = StyleSheet.create({
     flex: 1,
     padding: 12,
   },
-  buttonSmallText: {
-    fontSize: 14,
-    color: '#ffffff',
-    fontWeight: '600',
-  },
-  ledControlsGrid: {
-    gap: 16,
-    marginBottom: 12,
-  },
-  ledControl: {
-    backgroundColor: '#ffffff',
-    padding: 12,
-    borderRadius: 8,
-  },
-  ledLabel: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#2c3e50',
-    marginBottom: 8,
-  },
-  ledButtons: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  buttonRed: {
-    backgroundColor: '#e74c3c',
-  },
-  buttonGreen: {
-    backgroundColor: '#27ae60',
-  },
-  buttonBlue: {
-    backgroundColor: '#3498db',
-  },
-  buttonWhite: {
-    backgroundColor: '#ecf0f1',
-  },
-  textDark: {
-    color: '#2c3e50',
-  },
   logContainer: {
     backgroundColor: '#1e1e1e',
     borderRadius: 8,
     padding: 12,
     marginBottom: 20,
-    minHeight: 120,
+    minHeight: 100,
+    maxHeight: 200,
   },
   logText: {
     color: '#00ff00',
