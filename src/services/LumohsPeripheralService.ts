@@ -18,6 +18,45 @@ import {
 } from '../constants/LumohsGATT';
 import nativeLumohsPeripheral from './NativeLumohsPeripheral';
 
+// Binary buffer helpers (React Native compatible)
+const createBuffer = (size: number): Uint8Array => new Uint8Array(size);
+
+const writeUInt32LE = (buffer: Uint8Array, value: number, offset: number): void => {
+  buffer[offset] = value & 0xff;
+  buffer[offset + 1] = (value >> 8) & 0xff;
+  buffer[offset + 2] = (value >> 16) & 0xff;
+  buffer[offset + 3] = (value >> 24) & 0xff;
+};
+
+const writeInt16LE = (buffer: Uint8Array, value: number, offset: number): void => {
+  const uvalue = value < 0 ? 0x10000 + value : value;
+  buffer[offset] = uvalue & 0xff;
+  buffer[offset + 1] = (uvalue >> 8) & 0xff;
+};
+
+const writeUInt16LE = (buffer: Uint8Array, value: number, offset: number): void => {
+  buffer[offset] = value & 0xff;
+  buffer[offset + 1] = (value >> 8) & 0xff;
+};
+
+const writeUInt8 = (buffer: Uint8Array, value: number, offset: number): void => {
+  buffer[offset] = value & 0xff;
+};
+
+const writeInt8 = (buffer: Uint8Array, value: number, offset: number): void => {
+  buffer[offset] = value < 0 ? 0x100 + value : value;
+};
+
+const bufferToBase64 = (buffer: Uint8Array): string => {
+  const bytes = Array.from(buffer);
+  const binString = bytes.map((byte) => String.fromCharCode(byte)).join('');
+  return btoa(binString);
+};
+
+const isBuffer = (obj: any): obj is Uint8Array => {
+  return obj instanceof Uint8Array;
+};
+
 class LumohsPeripheralService {
   private deviceName: string;
   private isAdvertising: boolean = false;
@@ -25,10 +64,14 @@ class LumohsPeripheralService {
   private batteryLevel: number = 100;
   private currentSessionId: number = 0;
   private sessionStartTime: number = 0;
+  private sessionStartEpoch: number = 0;
   private eventLog: EventLogEntry[] = [];
   private lightStatus: number = 0x0000; // All LEDs off by default
   private sessionInterval: NodeJS.Timeout | null = null;
   private reconnectTimeout: NodeJS.Timeout | null = null;
+  private bootCount: number = 0;
+  private pagesWritten: number = 0;
+  private pagesUnsynced: number = 0;
 
   // Event listeners for characteristic updates
   private listeners: Map<string, Set<(data: any) => void>> = new Map();
@@ -40,6 +83,7 @@ class LumohsPeripheralService {
       .toUpperCase()
       .padStart(4, '0');
     this.deviceName = `${DEVICE_NAME_PREFIX}${randomHex}`;
+    this.bootCount = Math.floor(Math.random() * 100) + 1;
     
     // Setup native event listeners
     this.setupNativeListeners();
@@ -158,14 +202,18 @@ class LumohsPeripheralService {
   }
 
   /**
-   * Start Session
+   * Public method: Start Session (called from App.tsx or from BLE client)
    */
-  startSession(): void {
-    this.currentSessionId++;
+  startSession(sessionId?: number, epoch?: number): void {
+    this.currentSessionId = sessionId || this.currentSessionId + 1;
     this.sessionStartTime = Date.now();
+    this.sessionStartEpoch = epoch || Math.floor(Date.now() / 1000);
     this.eventLog = [];
     
-    console.log('[Lumohs Peripheral] Session started:', this.currentSessionId);
+    console.log('[DEVICE_EVENT] Session started:', {
+      session_id: this.currentSessionId,
+      epoch: this.sessionStartEpoch,
+    });
     
     this.addEventLog('SESSION_START', this.currentSessionId);
     
@@ -175,13 +223,7 @@ class LumohsPeripheralService {
     }
     
     this.sessionInterval = setInterval(() => {
-      const elapsed = Date.now() - this.sessionStartTime;
-      const tick: SessionTick = {
-        elapsed_ms: elapsed,
-        session_id: this.currentSessionId,
-      };
-      
-      this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.SESSION_TICK, tick);
+      this.sendSessionTick();
     }, 1000);
     
     this.notifyCharacteristic(CONTROL_CHARACTERISTICS.SESSION_CONTROL, {
@@ -191,9 +233,48 @@ class LumohsPeripheralService {
   }
 
   /**
-   * Stop Session
+   * Send a single session tick notification (32 bytes binary)
    */
-  stopSession(): void {
+  sendSessionTick(): void {
+    const elapsed = Date.now() - this.sessionStartTime;
+    
+    // Simulate varying tilt
+    const tiltDeg = 40 + (Math.random() - 0.5) * 10;
+    const tiltDegX10 = Math.round(tiltDeg * 10);
+    
+    // Simulate motion
+    const motionFlag = Math.random() > 0.3 ? 1 : 0;
+    
+    // Simulate accel (g * 64)
+    const accelX = Math.round((Math.random() - 0.5) * 64);
+    const accelY = Math.round((Math.random() - 0.5) * 64);
+    const accelZ = Math.round(-64 + Math.random() * 20);
+    
+    // Build 32-byte binary buffer
+    const buffer = createBuffer(32);
+    writeUInt32LE(buffer, this.currentSessionId, 0);
+    writeUInt32LE(buffer, elapsed, 4);
+    writeInt16LE(buffer, tiltDegX10, 8);
+    writeUInt8(buffer, this.batteryLevel, 10);
+    writeInt8(buffer, accelX, 11);
+    writeInt8(buffer, accelY, 12);
+    writeInt8(buffer, accelZ, 13);
+    writeUInt8(buffer, (this.lightStatus >> 8) & 0xFF, 14); // LED color
+    writeUInt8(buffer, motionFlag, 15);
+    writeUInt16LE(buffer, 0, 16); // pages_written
+    writeUInt16LE(buffer, 0, 18); // pages_unsynced
+    // bytes 20-31: reserved (zeros)
+    
+    console.log(`[DEVICE_EVENT] Session Tick: sid=${this.currentSessionId} elapsed=${elapsed}ms battery=${this.batteryLevel}% tilt=${tiltDeg.toFixed(1)}°`);
+    
+    // Notify with raw binary buffer
+    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.SESSION_TICK, buffer);
+  }
+
+  /**
+   * Public method: Stop Session (called from App.tsx or from BLE client)
+   */
+  stopSession(endReason: number = 0x02): void {
     if (this.sessionInterval) {
       clearInterval(this.sessionInterval);
       this.sessionInterval = null;
@@ -201,29 +282,68 @@ class LumohsPeripheralService {
     
     const duration = Date.now() - this.sessionStartTime;
     
-    console.log('[Lumohs Peripheral] Session stopped:', this.currentSessionId);
-    
-    this.addEventLog('SESSION_END', this.currentSessionId);
+    console.log('[DEVICE_EVENT] ═══════════════════════════════════════');
+    console.log('[DEVICE_EVENT] SESSION END');
+    console.log('[DEVICE_EVENT] ═══════════════════════════════════════');
+    console.log('[DEVICE_EVENT] Session ID:', this.currentSessionId);
+    console.log('[DEVICE_EVENT] Duration:', duration, 'ms (', (duration / 1000).toFixed(1), 's)');
+    console.log('[DEVICE_EVENT] Start epoch:', this.sessionStartEpoch);
+    console.log('[DEVICE_EVENT] End reason:', endReason, this.getEndReasonName(endReason));
+    console.log('[DEVICE_EVENT] Events logged:', this.eventLog.length);
     
     // Calculate average brightness from event log
     const lightEvents = this.eventLog.filter(e => e.event_type === 'LIGHT_CHANGED');
     const avgBrightness = lightEvents.length > 0
       ? Math.floor(lightEvents.reduce((sum, e) => sum + ((e.value || 0) & 0xff), 0) / lightEvents.length)
       : 0;
+    console.log('[DEVICE_EVENT] Avg brightness:', avgBrightness);
+    console.log('[DEVICE_EVENT] ═══════════════════════════════════════');
     
-    const summary: SessionSummary = {
+    this.addEventLog('SESSION_END', this.currentSessionId);
+    
+    // Update Session Summary characteristic (32-byte binary)
+    this.updateSessionSummaryCharacteristic();
+    
+    this.emit('sessionEnded', {
       session_id: this.currentSessionId,
       duration_ms: duration,
-      avg_brightness: avgBrightness,
-      events_logged: this.eventLog.length,
-      completed: true,
-    };
-    
-    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.SESSION_SUMMARY, summary);
-    this.notifyCharacteristic(CONTROL_CHARACTERISTICS.SESSION_CONTROL, {
-      status: 'stopped',
-      session_id: this.currentSessionId,
+      end_reason: endReason,
     });
+  }
+
+  /**
+   * Get end reason name (PDF §7)
+   */
+  private getEndReasonName(reason: number): string {
+    const reasons: { [key: number]: string } = {
+      0x01: 'INACTIVITY',
+      0x02: 'APP_CMD',
+      0x03: 'USB_PLUG',
+      0x04: 'LOW_BATTERY',
+      0x05: 'BLE_CMD',
+    };
+    return reasons[reason] || 'UNKNOWN';
+  }
+
+  /**
+   * Update Session Summary characteristic with current state (PDF §15 32-byte binary)
+   */
+  private updateSessionSummaryCharacteristic(): void {
+    const buffer = createBuffer(32);
+    const sessionState = this.sessionInterval ? 2 : 0; // 0=IDLE, 2=ACTIVE
+    const durationMs = this.sessionInterval ? Date.now() - this.sessionStartTime : 0;
+    
+    writeUInt32LE(buffer, this.bootCount, 0);
+    writeUInt16LE(buffer, this.pagesWritten, 4);
+    writeUInt16LE(buffer, 1904 - this.pagesWritten, 6); // pages_available (total ~1904)
+    writeUInt16LE(buffer, this.pagesUnsynced, 8);
+    writeUInt8(buffer, sessionState, 10);
+    writeUInt32LE(buffer, this.currentSessionId, 11);
+    writeUInt32LE(buffer, durationMs, 15);
+    writeUInt8(buffer, 0, 19); // debug_mode off
+    // 20-31: reserved zeros (already 0 from createBuffer)
+    
+    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.SESSION_SUMMARY, buffer);
   }
 
   /**
@@ -253,21 +373,110 @@ class LumohsPeripheralService {
    */
   setBatteryLevel(level: number): void {
     this.batteryLevel = Math.max(0, Math.min(100, level));
-    console.warn(`🔋 [Lumohs Peripheral] Setting battery level to ${this.batteryLevel}%`);
+    console.log(`[DEVICE_EVENT] Battery level changed: ${this.batteryLevel}%`);
     this.notifyCharacteristic(BATTERY_CHARACTERISTICS.BATTERY_LEVEL, {
       level: this.batteryLevel,
+    });
+    this.emit('batteryLevelChanged', { level: this.batteryLevel });
+  }
+
+  /**
+   * Simulate tilt and notify
+   */
+  simulateTilt(tiltDeg: number, inRange: boolean): void {
+    console.log(`[DEVICE_EVENT] Tilt simulated: ${tiltDeg}° in_range=${inRange}`);
+    
+    const tiltDegX10 = Math.round(tiltDeg * 10);
+    const buffer = createBuffer(3);
+    writeInt16LE(buffer, tiltDegX10, 0);
+    writeUInt8(buffer, inRange ? 1 : 0, 2);
+    
+    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.TILT_STATUS, {
+      tilt_deg: tiltDeg,
+      tilt_deg_x10: tiltDegX10,
+      in_range: inRange,
+    });
+    
+    this.emit('tiltUpdated', { tiltDeg, inRange });
+  }
+
+  /**
+   * Update light status and notify
+   */
+  updateLightStatus(color: number, brightness: number): void {
+    console.log(`[DEVICE_EVENT] Light status updated: color=${color} brightness=${brightness}`);
+    this.lightStatus = (color << 8) | brightness;
+    
+    // Encode as 2-byte binary: [color, brightness]
+    const buffer = createBuffer(2);
+    writeUInt8(buffer, color, 0);
+    writeUInt8(buffer, brightness, 1);
+    
+    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.LIGHT_STATUS, buffer);
+    
+    this.emit('lightStatusChanged', { color, brightness });
+  }
+
+  /**
+   * Start tilt stream (2Hz)
+   */
+  private tiltStreamInterval: NodeJS.Timeout | null = null;
+  private currentTiltDeg: number = 45.0;
+  
+  startTiltStream(): void {
+    if (this.tiltStreamInterval) {
+      clearInterval(this.tiltStreamInterval);
+    }
+    
+    console.log('[DEVICE_EVENT] Tilt stream started (2Hz)');
+    
+    this.tiltStreamInterval = setInterval(() => {
+      // Simulate varying tilt
+      this.currentTiltDeg += (Math.random() - 0.5) * 5;
+      this.currentTiltDeg = Math.max(0, Math.min(90, this.currentTiltDeg));
+      const inRange = this.currentTiltDeg >= 40 && this.currentTiltDeg <= 50;
+      
+      this.simulateTilt(this.currentTiltDeg, inRange);
+    }, 500); // 2Hz = 500ms
+  }
+
+  stopTiltStream(): void {
+    if (this.tiltStreamInterval) {
+      clearInterval(this.tiltStreamInterval);
+      this.tiltStreamInterval = null;
+      console.log('[DEVICE_EVENT] Tilt stream stopped');
+    }
+  }
+
+  /**
+   * Send debug message
+   */
+  sendDebugMessage(message: string): void {
+    console.log(`[DEVICE_EVENT] Debug TX: ${message}`);
+    
+    this.notifyCharacteristic(CONTROL_CHARACTERISTICS.DEBUG_TX, {
+      message,
+      timestamp: Date.now(),
     });
   }
 
   /**
    * Get Device Information
    */
-  getDeviceInfo() {
+  getDeviceInfo(): {
+    manufacturer: string;
+    model: string;
+    hardware: string;
+    firmware: string;
+    software: string;
+    deviceName: string;
+  } {
     return {
       manufacturer: DEVICE_INFO_VALUES.MANUFACTURER,
       model: `${DEVICE_INFO_VALUES.MODEL_PREFIX}${this.deviceName.split('-')[1]}`,
       hardware: DEVICE_INFO_VALUES.HARDWARE_REVISION,
       firmware: DEVICE_INFO_VALUES.FIRMWARE_VERSION,
+      software: DEVICE_INFO_VALUES.FIRMWARE_VERSION,
       deviceName: this.deviceName,
     };
   }
@@ -312,7 +521,7 @@ class LumohsPeripheralService {
       timestamp: new Date().toISOString(),
     };
     
-    console.log('[Lumohs Peripheral] Notify:', characteristicUUID, data);
+    console.log('[DEVICE_EVENT] Notify:', characteristicUUID, isBuffer(data) ? `${data.length} bytes` : data);
     
     // Emit to specific characteristic listeners (always)
     this.emit(`characteristic:${characteristicUUID}`, payload);
@@ -320,9 +529,15 @@ class LumohsPeripheralService {
     // Emit to general listeners (always)
     this.emit('characteristicUpdate', payload);
     
-    // Update native characteristic if available and advertising
-    if (nativeLumohsPeripheral.isAvailable() && this.isAdvertising) {
-      const dataString = JSON.stringify(data);
+    // Update native characteristic if available and connected
+    if (nativeLumohsPeripheral.isAvailable() && this.isClientConnected) {
+      // Convert data to string for native bridge
+      let dataString: string;
+      if (isBuffer(data)) {
+        dataString = bufferToBase64(data);
+      } else {
+        dataString = JSON.stringify(data);
+      }
       
       // Determine service UUID
       let serviceUUID = GATT_SERVICES.LUMOHS_TELEMETRY;
@@ -336,11 +551,11 @@ class LumohsPeripheralService {
       nativeLumohsPeripheral
         .updateCharacteristic(serviceUUID, characteristicUUID, dataString)
         .then(() => {
-          console.log('[Lumohs Peripheral] Native characteristic updated successfully');
+          console.log('[DEVICE_EVENT] Native characteristic updated successfully');
         })
         .catch((error) => {
           // Don't log error if no subscribers - this is expected
-          console.warn('[Lumohs Peripheral] Native update skipped (no subscribers):', error.message);
+          console.warn('[DEVICE_EVENT] Native update skipped (no subscribers):', error.message);
         });
     }
   }
@@ -433,10 +648,122 @@ class LumohsPeripheralService {
     });
     
     nativeLumohsPeripheral.addEventListener('onWriteRequest', (data) => {
-      console.warn('✍️ [Native] Write request:', data);
+      console.log('[DEVICE_EVENT] Write request received:', {
+        characteristicUUID: data.characteristicUUID,
+        valueLength: data.value ? data.value.length : 0,
+      });
+      
+      // Handle different characteristic writes
+      this.handleCharacteristicWrite(data.characteristicUUID, data.value);
       this.emit('writeRequest', data);
-      // Handle write requests from clients
     });
+  }
+
+  /**
+   * Handle characteristic write from client
+   */
+  private handleCharacteristicWrite(characteristicUUID: string, base64Value: string): void {
+    try {
+      console.log('[DEVICE_EVENT] Handling write for characteristic:', characteristicUUID);
+      
+      // Normalize UUID to lowercase for comparison
+      const normalizedUUID = characteristicUUID.toLowerCase();
+      
+      // Decode base64 to buffer
+      const binaryString = atob(base64Value);
+      const bytes = new Uint8Array(binaryString.length);
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      
+      // Handle Light Command (2 bytes: color, brightness)
+      if (normalizedUUID === CONTROL_CHARACTERISTICS.LIGHT_COMMAND.toLowerCase()) {
+        if (bytes.length >= 2) {
+          const color = bytes[0];
+          const brightness = bytes[1];
+          console.log('[DEVICE_EVENT] Light Command received:', { color, brightness });
+          
+          // Update light status
+          this.updateLightStatus(color, brightness);
+          this.emit('lightCommand', { color, brightness });
+        } else {
+          console.warn('[DEVICE_EVENT] Invalid Light Command length:', bytes.length);
+        }
+      }
+      
+      // Handle Session Control (1+ bytes: command + optional params)
+      else if (normalizedUUID === CONTROL_CHARACTERISTICS.SESSION_CONTROL.toLowerCase()) {
+        if (bytes.length >= 1) {
+          const command = bytes[0];
+          console.log('[DEVICE_EVENT] Session Command received:', command, 'bytes:', bytes.length);
+          
+          if (command === 0x01) { // Start session (9 bytes total)
+            if (bytes.length >= 9) {
+              const sessionId = bytes[1] | (bytes[2] << 8) | (bytes[3] << 16) | (bytes[4] << 24);
+              const epoch = bytes[5] | (bytes[6] << 8) | (bytes[7] << 16) | (bytes[8] << 24);
+              console.log('[DEVICE_EVENT] Session START:', { sessionId, epoch });
+              this.startSession(sessionId, epoch);
+              this.emit('sessionCommand', { command, sessionId, epoch });
+            }
+          } else if (command === 0x02) { // Stop session
+            console.log('[DEVICE_EVENT] Session STOP command from client');
+            this.stopSession(0x02); // APP_CMD
+            this.emit('sessionCommand', { command });
+          }
+        }
+      }
+      
+      // Handle Device Config — PDF §13 keyed write (not flash-page TLV)
+      else if (normalizedUUID === CONTROL_CHARACTERISTICS.DEVICE_CONFIG.toLowerCase()) {
+        console.log('[DEVICE_EVENT] Device Config write received:', bytes.length, 'bytes');
+        if (bytes.length < 2) {
+          console.warn('[DEVICE_EVENT] Device Config write too short');
+          return;
+        }
+        const key = bytes[0];
+        if (key === 0x01) {
+          const buzzerMute = bytes[1] !== 0;
+          console.log('[DEVICE_EVENT] Config buzzer mute:', buzzerMute);
+          this.emit('configWrite', { key: 0x01, buzzerMute });
+        } else if (key === 0x02 && bytes.length >= 4) {
+          this.emit('configWrite', {
+            key: 0x02,
+            tiltTargetDeg: bytes[1],
+            tiltToleranceDeg: bytes[2],
+            tiltGuidanceEn: bytes[3] !== 0,
+          });
+          console.log('[DEVICE_EVENT] Config tilt:', {
+            target: bytes[1],
+            tolerance: bytes[2],
+            enabled: bytes[3] !== 0,
+          });
+        } else if (key === 0x03 && bytes.length >= 3) {
+          const inactivityMin = bytes[1] | (bytes[2] << 8);
+          this.emit('configWrite', { key: 0x03, inactivityMin });
+          console.log('[DEVICE_EVENT] Config inactivity min:', inactivityMin);
+        } else {
+          console.log('[DEVICE_EVENT] Config unknown key or length:', key, bytes.length);
+          this.emit('configWrite', { key, rawLength: bytes.length });
+        }
+      }
+      
+      // Handle Admin Commands
+      else if (normalizedUUID === CONTROL_CHARACTERISTICS.ADMIN_COMMAND.toLowerCase()) {
+        if (bytes.length >= 1) {
+          const adminCmd = bytes[0];
+          console.log('[DEVICE_EVENT] Admin Command received:', adminCmd);
+          this.emit('adminCommand', { command: adminCmd });
+        }
+      }
+      
+      else {
+        console.log('[DEVICE_EVENT] Write to unknown characteristic:', characteristicUUID);
+        console.log('[DEVICE_EVENT] Available characteristics:', Object.entries(CONTROL_CHARACTERISTICS));
+      }
+      
+    } catch (error) {
+      console.error('[DEVICE_EVENT] Error handling write:', error);
+    }
   }
 
   /**
@@ -473,6 +800,11 @@ class LumohsPeripheralService {
     if (this.sessionInterval) {
       clearInterval(this.sessionInterval);
       this.sessionInterval = null;
+    }
+    
+    if (this.tiltStreamInterval) {
+      clearInterval(this.tiltStreamInterval);
+      this.tiltStreamInterval = null;
     }
     
     if (this.reconnectTimeout) {

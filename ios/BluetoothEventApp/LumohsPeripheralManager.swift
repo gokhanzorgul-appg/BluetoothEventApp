@@ -25,12 +25,16 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
   private var lightCommandChar: CBMutableCharacteristic!
   private var sessionControlChar: CBMutableCharacteristic!
   private var eventMarkerChar: CBMutableCharacteristic!
+  private var adminCommandChar: CBMutableCharacteristic!
+  private var deviceConfigChar: CBMutableCharacteristic!
+  private var debugTxChar: CBMutableCharacteristic!
   
   // Telemetry Characteristics
   private var lightStatusChar: CBMutableCharacteristic!
   private var sessionTickChar: CBMutableCharacteristic!
   private var sessionSummaryChar: CBMutableCharacteristic!
   private var eventLogChar: CBMutableCharacteristic!
+  private var tiltStatusChar: CBMutableCharacteristic!
   
   // Battery Characteristic
   private var batteryLevelChar: CBMutableCharacteristic!
@@ -39,12 +43,31 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
   private var isAdvertising = false
   private var subscribedCentrals: Set<CBCentral> = []
   
+  // Device Config (PDF §13) — 16-byte read blob; keyed writes update these fields
+  private var buzzerMute: UInt8 = 0
+  private var tiltTargetDeg: UInt8 = 0
+  private var tiltToleranceDeg: UInt8 = 10
+  private var tiltGuidanceEn: UInt8 = 0
+  private var inactivityMin: UInt16 = 5
+  
+  // Session Summary state (PDF §15)
+  private var bootCount: UInt32 = 0
+  private var pagesWritten: UInt16 = 0
+  private var pagesUnsynced: UInt16 = 0
+  private var currentSessionId: UInt32 = 0
+  private var sessionStartTimestamp: Date?
+  private var sessionDurationMs: UInt32 = 0
+  private var sessionState: UInt8 = 0 // 0=IDLE, 1=ARMED, 2=ACTIVE
+  
   override init() {
     super.init()
     
     // Generate device name
     let randomHex = String(format: "%04X", arc4random_uniform(0xFFFF))
     self.deviceName = "Lumohs-\(randomHex)"
+    
+    // Initialize session summary state
+    bootCount = UInt32.random(in: 1...100)
     
     // Initialize peripheral manager
     peripheralManager = CBPeripheralManager(delegate: self, queue: nil)
@@ -114,9 +137,17 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     resolve(["isAdvertising": isAdvertising])
   }
   
-  @objc func updateCharacteristic(_ serviceUUID: String, characteristicUUID: String, value: String, 
+  @objc func updateCharacteristic(_ serviceUUID: String, characteristicUUID: String, value: String,
                                    resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
-    guard let data = value.data(using: .utf8) else {
+    // JS sends binary payloads as Base64 (react-native bridge). Using UTF-8 of that string
+    // would push ASCII bytes of "AwUA" etc., so the central parses wrong values (e.g. 65, 49).
+    let data: Data
+    if let decoded = Data(base64Encoded: value, options: [.ignoreUnknownCharacters]), !decoded.isEmpty {
+      data = decoded
+    } else if let utf8 = value.data(using: .utf8) {
+      // Plain-text payloads (e.g. debug strings) when not valid base64
+      data = utf8
+    } else {
       reject("E_DATA", "Invalid data", nil)
       return
     }
@@ -133,6 +164,10 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       characteristic = sessionSummaryChar
     case "BFC16370-E2F1-460A-A774-89CF1A8EBB94":
       characteristic = eventLogChar
+    case "E4B5C6D7-8F9A-0B1C-2D3E-4F5A6B7C8D9E":
+      characteristic = tiltStatusChar
+    case "D3A2F5E8-7B4C-4F1A-9E6D-8C2B1A0F3E5D":
+      characteristic = debugTxChar
     case "5B0197F6-7EA4-4A3B-AE85-847DD004AA79":
       characteristic = eventMarkerChar
     case "00002A19-0000-1000-8000-00805F9B34FB":
@@ -212,7 +247,21 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       "characteristicUUID": request.characteristic.uuid.uuidString
     ])
     
-    // Handle read request
+    // PDF §13 Device Config — always return 16-byte packed blob (even if characteristic.value is nil)
+    if request.characteristic.uuid == CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890") {
+      request.value = buildDeviceConfigReadBlob()
+      peripheralManager.respond(to: request, withResult: .success)
+      return
+    }
+    
+    // PDF §15 Session Summary — always return 32-byte packed blob (even if characteristic.value is nil)
+    if request.characteristic.uuid == CBUUID(string: "37D7A1C2-759A-4876-B280-F816A8C0F7BE") {
+      request.value = buildSessionSummaryReadBlob()
+      peripheralManager.respond(to: request, withResult: .success)
+      return
+    }
+    
+    // Other characteristics: use cached value if present
     if let value = request.characteristic.value {
       request.value = value
       peripheralManager.respond(to: request, withResult: .success)
@@ -225,6 +274,33 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     for request in requests {
       guard let value = request.value else { continue }
       
+      // Handle Device Config writes (PDF §13)
+      if request.characteristic.uuid == CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890") {
+        applyDeviceConfigWrite(value)
+        // Keep value nil so centrals always trigger didReceiveRead with fresh blob (PDF §13)
+        deviceConfigChar.value = nil
+      }
+      
+      // Handle Session Control writes to update session summary state
+      if request.characteristic.uuid == CBUUID(string: "EDEE3136-43C1-4E76-9C21-7B88996CF1A3") && value.count > 0 {
+        let command = value[0]
+        if command == 0x01 && value.count >= 9 {
+          // Session START
+          let sessionIdBytes = value.subdata(in: 1..<5)
+          currentSessionId = sessionIdBytes.withUnsafeBytes { $0.load(as: UInt32.self) }
+          sessionState = 2 // ACTIVE
+          sessionStartTimestamp = Date()
+          sessionDurationMs = 0
+        } else if command == 0x02 {
+          // Session STOP
+          if let startTime = sessionStartTimestamp {
+            sessionDurationMs = UInt32(Date().timeIntervalSince(startTime) * 1000)
+          }
+          sessionState = 0 // IDLE
+          sessionStartTimestamp = nil
+        }
+      }
+      
       sendEvent(withName: "onWriteRequest", body: [
         "characteristicUUID": request.characteristic.uuid.uuidString,
         "value": value.base64EncodedString()
@@ -235,6 +311,87 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
   }
   
   // MARK: - Private Methods
+  
+  /// PDF §13 read format (16 bytes LE where applicable)
+  private func buildDeviceConfigReadBlob() -> Data {
+    var d = Data(count: 16)
+    d[0] = buzzerMute != 0 ? 1 : 0
+    d[1] = tiltTargetDeg
+    d[2] = tiltToleranceDeg
+    d[3] = tiltGuidanceEn
+    d[4] = UInt8(inactivityMin & 0xFF)
+    d[5] = UInt8((inactivityMin >> 8) & 0xFF)
+    return d
+  }
+  
+  /// PDF §15 read format (32 bytes LE)
+  private func buildSessionSummaryReadBlob() -> Data {
+    var d = Data(count: 32)
+    
+    // Calculate current duration if session is active
+    var currentDuration = sessionDurationMs
+    if sessionState == 2, let startTime = sessionStartTimestamp {
+      currentDuration = UInt32(Date().timeIntervalSince(startTime) * 1000)
+    }
+    
+    // boot_count (4 bytes LE)
+    d[0] = UInt8(bootCount & 0xFF)
+    d[1] = UInt8((bootCount >> 8) & 0xFF)
+    d[2] = UInt8((bootCount >> 16) & 0xFF)
+    d[3] = UInt8((bootCount >> 24) & 0xFF)
+    // pages_written (2 bytes LE)
+    d[4] = UInt8(pagesWritten & 0xFF)
+    d[5] = UInt8((pagesWritten >> 8) & 0xFF)
+    // pages_available (2 bytes LE) — assume 1904 total
+    let pagesAvailable = 1904 - pagesWritten
+    d[6] = UInt8(pagesAvailable & 0xFF)
+    d[7] = UInt8((pagesAvailable >> 8) & 0xFF)
+    // pages_unsynced (2 bytes LE)
+    d[8] = UInt8(pagesUnsynced & 0xFF)
+    d[9] = UInt8((pagesUnsynced >> 8) & 0xFF)
+    // session_state (1 byte)
+    d[10] = sessionState
+    // session_id (4 bytes LE)
+    d[11] = UInt8(currentSessionId & 0xFF)
+    d[12] = UInt8((currentSessionId >> 8) & 0xFF)
+    d[13] = UInt8((currentSessionId >> 16) & 0xFF)
+    d[14] = UInt8((currentSessionId >> 24) & 0xFF)
+    // duration_ms (4 bytes LE) — current if active, final if idle
+    d[15] = UInt8(currentDuration & 0xFF)
+    d[16] = UInt8((currentDuration >> 8) & 0xFF)
+    d[17] = UInt8((currentDuration >> 16) & 0xFF)
+    d[18] = UInt8((currentDuration >> 24) & 0xFF)
+    // debug_mode (1 byte)
+    d[19] = 0
+    // bytes 20-31: reserved (zeros)
+    return d
+  }
+  
+  /// PDF §13 write format (keyed, min 2 bytes)
+  private func applyDeviceConfigWrite(_ value: Data) {
+    guard value.count >= 2 else { return }
+    let key = value[0]
+    switch key {
+    case 0x01:
+      buzzerMute = value[1] != 0 ? 1 : 0
+    case 0x02:
+      guard value.count >= 4 else { return }
+      tiltTargetDeg = value[1]
+      tiltToleranceDeg = value[2]
+      tiltGuidanceEn = value[3] != 0 ? 1 : 0
+    case 0x03:
+      guard value.count >= 3 else { return }
+      let lo = UInt16(value[1])
+      let hi = UInt16(value[2]) << 8
+      var mins = lo | hi
+      if mins == 0 {
+        mins = 5
+      }
+      inactivityMin = mins
+    default:
+      break
+    }
+  }
   
   private func setupServices() {
     // Battery Service
@@ -267,7 +424,7 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     
     lightCommandChar = CBMutableCharacteristic(
       type: CBUUID(string: "C434A138-ED2C-4C27-A479-C678EF511AF8"),
-      properties: [.write, .notify],
+      properties: [.write, .writeWithoutResponse, .notify],
       value: nil,
       permissions: [.writeable]
     )
@@ -286,11 +443,27 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       permissions: [.readable]
     )
     
+    adminCommandChar = CBMutableCharacteristic(
+      type: CBUUID(string: "A3A7C96D-4379-4DA4-88D3-A4BCD20AD091"),
+      properties: [.write],
+      value: nil,
+      permissions: [.writeable]
+    )
+    
+    deviceConfigChar = CBMutableCharacteristic(
+      type: CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890"),
+      properties: [.write, .read],
+      value: nil,
+      permissions: [.writeable, .readable]
+    )
+    
     controlService.characteristics = [
       powerCommandChar,
       lightCommandChar,
       sessionControlChar,
-      eventMarkerChar
+      eventMarkerChar,
+      adminCommandChar,
+      deviceConfigChar
     ]
     
     // Lumohs Telemetry Service
@@ -327,11 +500,28 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       permissions: [.readable]
     )
     
+    tiltStatusChar = CBMutableCharacteristic(
+      type: CBUUID(string: "E4B5C6D7-8F9A-0B1C-2D3E-4F5A6B7C8D9E"),
+      properties: [.notify],
+      value: nil,
+      permissions: [.readable]
+    )
+    
+    debugTxChar = CBMutableCharacteristic(
+      type: CBUUID(string: "D3A2F5E8-7B4C-4F1A-9E6D-8C2B1A0F3E5D"),
+      properties: [.notify],
+      value: nil,
+      permissions: [.readable]
+    )
+    
+    // DATA_SYNC and EVENT_LOG share the same UUID in the client spec; one GATT characteristic only.
     telemetryService.characteristics = [
       lightStatusChar,
       sessionTickChar,
       sessionSummaryChar,
-      eventLogChar
+      eventLogChar,
+      tiltStatusChar,
+      debugTxChar
     ]
     
     // Add services to peripheral manager

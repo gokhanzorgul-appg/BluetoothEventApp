@@ -41,12 +41,31 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
   private var connectedCentrals: Set<CBCentral> = []
   private var centralSubscriptionCount: [String: Int] = [:]
   
+  // Device Config (PDF §13) — 16-byte read blob; keyed writes update these fields
+  private var buzzerMute: UInt8 = 0
+  private var tiltTargetDeg: UInt8 = 0
+  private var tiltToleranceDeg: UInt8 = 10
+  private var tiltGuidanceEn: UInt8 = 0
+  private var inactivityMin: UInt16 = 5
+  
+  // Session Summary state (PDF §15)
+  private var bootCount: UInt32 = 0
+  private var pagesWritten: UInt16 = 0
+  private var pagesUnsynced: UInt16 = 0
+  private var currentSessionId: UInt32 = 0
+  private var sessionStartTimestamp: Date?
+  private var sessionDurationMs: UInt32 = 0
+  private var sessionState: UInt8 = 0 // 0=IDLE, 1=ARMED, 2=ACTIVE
+  
   override init() {
     super.init()
     
     // Generate device name
     let randomHex = String(format: "%04X", arc4random_uniform(0xFFFF))
     self.deviceName = "Lumohs-\(randomHex)"
+    
+    // Initialize session summary state
+    bootCount = UInt32.random(in: 1...100)
     
     // Initialize peripheral manager
     peripheralManager = CBPeripheralManager(delegate: self, queue: nil)
@@ -118,9 +137,14 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     resolve(["isAdvertising": isAdvertising])
   }
   
-  @objc func updateCharacteristic(_ serviceUUID: String, characteristicUUID: String, value: String, 
+  @objc func updateCharacteristic(_ serviceUUID: String, characteristicUUID: String, value: String,
                                    resolver resolve: RCTPromiseResolveBlock, rejecter reject: RCTPromiseRejectBlock) {
-    guard let data = value.data(using: .utf8) else {
+    let data: Data
+    if let decoded = Data(base64Encoded: value, options: [.ignoreUnknownCharacters]), !decoded.isEmpty {
+      data = decoded
+    } else if let utf8 = value.data(using: .utf8) {
+      data = utf8
+    } else {
       reject("E_DATA", "Invalid data", nil)
       return
     }
@@ -249,7 +273,33 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       "characteristicUUID": request.characteristic.uuid.uuidString
     ])
     
-    // Handle read request
+    // PDF §13 Device Config — always return 16-byte packed blob (even if characteristic.value is nil)
+    if request.characteristic.uuid == CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890") {
+      let blob = buildDeviceConfigReadBlob()
+      let offset = request.offset
+      if offset > blob.count {
+        peripheralManager.respond(to: request, withResult: .invalidOffset)
+        return
+      }
+      request.value = blob.subdata(in: offset..<blob.count)
+      peripheralManager.respond(to: request, withResult: .success)
+      return
+    }
+    
+    // PDF §15 Session Summary — always return 32-byte packed blob (even if characteristic.value is nil)
+    if request.characteristic.uuid == CBUUID(string: "37D7A1C2-759A-4876-B280-F816A8C0F7BE") {
+      let blob = buildSessionSummaryReadBlob()
+      let offset = request.offset
+      if offset > blob.count {
+        peripheralManager.respond(to: request, withResult: .invalidOffset)
+        return
+      }
+      request.value = blob.subdata(in: offset..<blob.count)
+      peripheralManager.respond(to: request, withResult: .success)
+      return
+    }
+    
+    // Other characteristics: use cached value if present
     if let value = request.characteristic.value {
       request.value = value
       peripheralManager.respond(to: request, withResult: .success)
@@ -261,6 +311,31 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
   func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
     for request in requests {
       guard let value = request.value else { continue }
+      
+      // Handle Device Config writes (PDF §13)
+      if request.characteristic.uuid == CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890") {
+        applyDeviceConfigWrite(value)
+      }
+      
+      // Handle Session Control writes to update session summary state
+      if request.characteristic.uuid == CBUUID(string: "EDEE3136-43C1-4E76-9C21-7B88996CF1A3") && value.count > 0 {
+        let command = value[0]
+        if command == 0x01 && value.count >= 9 {
+          // Session START
+          let sessionIdBytes = value.subdata(in: 1..<5)
+          currentSessionId = sessionIdBytes.withUnsafeBytes { $0.load(as: UInt32.self) }
+          sessionState = 2 // ACTIVE
+          sessionStartTimestamp = Date()
+          sessionDurationMs = 0
+        } else if command == 0x02 {
+          // Session STOP
+          if let startTime = sessionStartTimestamp {
+            sessionDurationMs = UInt32(Date().timeIntervalSince(startTime) * 1000)
+          }
+          sessionState = 0 // IDLE
+          sessionStartTimestamp = nil
+        }
+      }
       
       sendEvent(withName: "onWriteRequest", body: [
         "characteristicUUID": request.characteristic.uuid.uuidString,
@@ -304,7 +379,7 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     
     lightCommandChar = CBMutableCharacteristic(
       type: CBUUID(string: "C434A138-ED2C-4C27-A479-C678EF511AF8"),
-      properties: [.write, .notify],
+      properties: [.write, .writeWithoutResponse, .notify],
       value: nil,
       permissions: [.writeable]
     )
@@ -375,5 +450,84 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     peripheralManager.add(batteryService)
     peripheralManager.add(controlService)
     peripheralManager.add(telemetryService)
+  }
+  
+  /// PDF §13 read format (16 bytes LE where applicable)
+  private func buildDeviceConfigReadBlob() -> Data {
+    var d = Data(count: 16)
+    d[0] = buzzerMute != 0 ? 1 : 0
+    d[1] = tiltTargetDeg
+    d[2] = tiltToleranceDeg
+    d[3] = tiltGuidanceEn
+    d[4] = UInt8(inactivityMin & 0xFF)
+    d[5] = UInt8((inactivityMin >> 8) & 0xFF)
+    return d
+  }
+  
+  /// PDF §13 write format (keyed, min 2 bytes)
+  private func applyDeviceConfigWrite(_ value: Data) {
+    guard value.count >= 2 else { return }
+    let key = value[0]
+    switch key {
+    case 0x01:
+      buzzerMute = value[1] != 0 ? 1 : 0
+    case 0x02:
+      if value.count >= 4 {
+        tiltTargetDeg = value[1]
+        tiltToleranceDeg = value[2]
+        tiltGuidanceEn = value[3] != 0 ? 1 : 0
+      }
+    case 0x03:
+      if value.count >= 3 {
+        var mins = UInt16(value[1]) | (UInt16(value[2]) << 8)
+        if mins == 0 { mins = 5 }
+        inactivityMin = mins
+      }
+    default:
+      break
+    }
+  }
+  
+  /// PDF §15 read format (32 bytes LE)
+  private func buildSessionSummaryReadBlob() -> Data {
+    var d = Data(count: 32)
+    
+    // Calculate current duration if session is active
+    var currentDuration = sessionDurationMs
+    if sessionState == 2, let startTime = sessionStartTimestamp {
+      currentDuration = UInt32(Date().timeIntervalSince(startTime) * 1000)
+    }
+    
+    // boot_count (4 bytes LE)
+    d[0] = UInt8(bootCount & 0xFF)
+    d[1] = UInt8((bootCount >> 8) & 0xFF)
+    d[2] = UInt8((bootCount >> 16) & 0xFF)
+    d[3] = UInt8((bootCount >> 24) & 0xFF)
+    // pages_written (2 bytes LE)
+    d[4] = UInt8(pagesWritten & 0xFF)
+    d[5] = UInt8((pagesWritten >> 8) & 0xFF)
+    // pages_available (2 bytes LE) — assume 1904 total
+    let pagesAvailable = 1904 - pagesWritten
+    d[6] = UInt8(pagesAvailable & 0xFF)
+    d[7] = UInt8((pagesAvailable >> 8) & 0xFF)
+    // pages_unsynced (2 bytes LE)
+    d[8] = UInt8(pagesUnsynced & 0xFF)
+    d[9] = UInt8((pagesUnsynced >> 8) & 0xFF)
+    // session_state (1 byte)
+    d[10] = sessionState
+    // session_id (4 bytes LE)
+    d[11] = UInt8(currentSessionId & 0xFF)
+    d[12] = UInt8((currentSessionId >> 8) & 0xFF)
+    d[13] = UInt8((currentSessionId >> 16) & 0xFF)
+    d[14] = UInt8((currentSessionId >> 24) & 0xFF)
+    // duration_ms (4 bytes LE) — current if active, final if idle
+    d[15] = UInt8(currentDuration & 0xFF)
+    d[16] = UInt8((currentDuration >> 8) & 0xFF)
+    d[17] = UInt8((currentDuration >> 16) & 0xFF)
+    d[18] = UInt8((currentDuration >> 24) & 0xFF)
+    // debug_mode (1 byte)
+    d[19] = 0
+    // bytes 20-31: reserved (zeros)
+    return d
   }
 }

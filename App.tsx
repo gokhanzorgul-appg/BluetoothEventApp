@@ -6,26 +6,41 @@
 
 import React, { useState, useEffect } from 'react';
 import {
-  SafeAreaView,
-  ScrollView,
   StatusBar,
   StyleSheet,
+  View,
   Text,
   TouchableOpacity,
-  View,
   Alert,
+  ScrollView,
   Platform,
   PermissionsAndroid,
+  SafeAreaView
 } from 'react-native';
 import lumohsPeripheral from './src/services/LumohsPeripheralService';
+import ConnectedScreen from './src/screens/ConnectedScreen';
+import AdvertisingScreen from './src/screens/AdvertisingScreen';
+
+type SimDeviceInfo = {
+  manufacturer: string;
+  model: string;
+  hardware: string;
+  firmware: string;
+  software: string;
+  deviceName: string;
+};
 
 function App(): React.JSX.Element {
   const [isAdvertising, setIsAdvertising] = useState<boolean>(false);
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [isWaitingForClient, setIsWaitingForClient] = useState<boolean>(false);
-  const [batteryLevel, setBatteryLevel] = useState<number>(100);
-  const [deviceInfo, setDeviceInfo] = useState(lumohsPeripheral.getDeviceInfo());
+  const [batteryLevel, setBatteryLevel] = useState<number>(60);
+  const [deviceInfo, setDeviceInfo] = useState<SimDeviceInfo>(() => lumohsPeripheral.getDeviceInfo());
   const [eventLog, setEventLog] = useState<string[]>([]);
+  const [lightStatus, setLightStatus] = useState({ color: 0, brightness: 0 });
+  const [tiltStatus, setTiltStatus] = useState<{ tilt_deg: number; in_range: boolean } | null>(null);
+  const [sessionActive, setSessionActive] = useState<boolean>(false);
+  const [buzzerMuted, setBuzzerMuted] = useState<boolean>(false);
 
   useEffect(() => {
     console.log('[App] Initializing BLE Peripheral');
@@ -96,6 +111,7 @@ function App(): React.JSX.Element {
       lumohsPeripheral.on('clientDisconnected', (data) => {
         console.log('[App] Client disconnected:', data);
         setIsConnected(false);
+        setSessionActive(false);
         addLog(`⚠️ Client bağlantısı koptu`);
       });
 
@@ -109,6 +125,51 @@ function App(): React.JSX.Element {
 
       lumohsPeripheral.on('batteryLevelChanged', (data) => {
         addLog(`🔋 Batarya: ${data.level}%`);
+      });
+
+      lumohsPeripheral.on('lightStatusChanged', (data) => {
+        setLightStatus(data);
+        addLog(`💡 Işık: color=${data.color} brightness=${data.brightness}`);
+      });
+
+      lumohsPeripheral.on('tiltUpdated', (data) => {
+        setTiltStatus({ tilt_deg: data.tiltDeg, in_range: data.inRange });
+      });
+
+      // Listen for Light Command from client
+      lumohsPeripheral.on('lightCommand', (data) => {
+        console.log('[DEVICE_EVENT] Light Command from client:', data);
+        setLightStatus({ color: data.color, brightness: data.brightness });
+        addLog(`💡 Client > Light: color=${data.color} brightness=${data.brightness}`);
+      });
+
+      // Listen for Config writes from client (PDF §13 keyed)
+      lumohsPeripheral.on('configWrite', (data: { key?: number; buzzerMute?: boolean }) => {
+        console.log('[DEVICE_EVENT] Config write from client:', data);
+        if (data.key === 0x01 && typeof data.buzzerMute === 'boolean') {
+          setBuzzerMuted(data.buzzerMute);
+          addLog(data.buzzerMute ? '🔕 Client > Buzzer: MUTED' : '🔔 Client > Buzzer: UNMUTED');
+        } else if (data.key === 0x02) {
+          addLog(`⚙️ Client > Config tilt (see log)`);
+        } else if (data.key === 0x03) {
+          addLog(`⚙️ Client > Config inactivity`);
+        } else {
+          addLog(`⚙️ Client > Config key=${data.key}`);
+        }
+      });
+
+      // Listen for Session commands from client
+      lumohsPeripheral.on('sessionCommand', (data) => {
+        console.log('[DEVICE_EVENT] Session command from client:', data);
+        if (data.command === 0x01) {
+          setSessionActive(true);
+          addLog(`🎯 Client > Session START: ID=${data.sessionId} epoch=${data.epoch}`);
+        } else if (data.command === 0x02) {
+          setSessionActive(false);
+          addLog(`🎯 Client > Session STOP`);
+        } else {
+          addLog(`🎯 Client > Session: Unknown (${data.command})`);
+        }
       });
       
       console.log('[App] Event listeners setup complete');
@@ -162,10 +223,10 @@ function App(): React.JSX.Element {
 
   const resetBattery = async () => {
     try {
-      console.log(`[App] Resetting battery: ${batteryLevel}% → 100%`);
-      setBatteryLevel(100);
-      await lumohsPeripheral.setBatteryLevel(100);
-      addLog('Battery reset to 100%');
+      console.log(`[App] Resetting battery: ${batteryLevel}% → 60%`);
+      setBatteryLevel(60);
+      await lumohsPeripheral.setBatteryLevel(60);
+      addLog('Battery reset to 60%');
     } catch (error: any) {
       const errorMsg = error?.message || String(error);
       console.error('[App] Battery reset error:', error);
@@ -174,145 +235,91 @@ function App(): React.JSX.Element {
     }
   };
 
+  const handleUpdateLight = (color: number, brightness: number) => {
+    lumohsPeripheral.updateLightStatus(color, brightness);
+  };
+
+  const handleUpdateTilt = (tiltDeg: number, inRange: boolean) => {
+    lumohsPeripheral.simulateTilt(tiltDeg, inRange);
+  };
+
+  const handleStartSessionTick = () => {
+    lumohsPeripheral.startSession();
+    setSessionActive(true);
+    addLog('▶️ Session tick started (1Hz auto)');
+  };
+
+  const handleStopSessionTick = () => {
+    lumohsPeripheral.stopSession();
+    setSessionActive(false);
+    addLog('⏹️ Session tick stopped');
+  };
+
+  const handleSendSingleSessionTick = () => {
+    lumohsPeripheral.sendSessionTick();
+    addLog('🔥 Single Session Tick sent');
+  };
+
+  const handleStartTiltStream = () => {
+    lumohsPeripheral.startTiltStream();
+    addLog('▶️ Tilt stream started (2Hz)');
+  };
+
+  const handleStopTiltStream = () => {
+    lumohsPeripheral.stopTiltStream();
+    addLog('⏹️ Tilt stream stopped');
+  };
+
+  const handleSendDebugMessage = (message: string) => {
+    lumohsPeripheral.sendDebugMessage(message);
+    addLog(`📤 Debug TX: ${message}`);
+  };
+
   return (
-    <SafeAreaView style={styles.container}>
+    <View style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor="#2c3e50" />
       
       <View style={styles.header}>
-        <Text style={styles.headerTitle}>BLE Peripheral</Text>
+        <Text style={styles.headerTitle}>BLE Peripheral Simulator</Text>
         <Text style={styles.headerSubtitle}>{deviceInfo.deviceName}</Text>
         <Text style={styles.headerInfo}>
-          {deviceInfo.manufacturer}
+          {isConnected ? '✅ Connected' : isWaitingForClient ? '⏳ Waiting' : '📡 Ready'}
         </Text>
       </View>
 
-      {/* Status Card */}
-      <View style={styles.statusCard}>
-        <View style={styles.statusRow}>
-          <Text style={styles.statusLabel}>Bluetooth:</Text>
-          <View
-            style={[
-              styles.statusBadge,
-              isAdvertising || isConnected ? styles.statusActive : styles.statusInactive,
-            ]}>
-            <Text style={styles.statusBadgeText}>
-              {isAdvertising || isConnected ? '✓ Aktif' : '✗ Kapalı'}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.statusRow}>
-          <Text style={styles.statusLabel}>Client Durumu:</Text>
-          <View
-            style={[
-              styles.statusBadge,
-              isConnected 
-                ? styles.statusConnected 
-                : isWaitingForClient 
-                ? styles.statusWaiting 
-                : styles.statusInactive,
-            ]}>
-            <Text style={styles.statusBadgeText}>
-              {isConnected 
-                ? '✓ Bağlı' 
-                : isWaitingForClient 
-                ? '⏳ Bekleniyor' 
-                : '✗ Bağlı Değil'}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.statusRow}>
-          <Text style={styles.statusLabel}>Batarya:</Text>
-          <View
-            style={[
-              styles.statusBadge,
-              batteryLevel > 50 ? styles.statusActive : styles.statusWarning,
-            ]}>
-            <Text style={styles.statusBadgeText}>🔋 {batteryLevel}%</Text>
-          </View>
-        </View>
-      </View>
-
-      <ScrollView style={styles.content}>
-        {/* Device Information */}
-        <Text style={styles.sectionTitle}>Device Information</Text>
-        <View style={styles.infoCard}>
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>Name:</Text>
-            <Text style={styles.infoValue}>{deviceInfo.deviceName}</Text>
-          </View>
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>Model:</Text>
-            <Text style={styles.infoValue}>{deviceInfo.model}</Text>
-          </View>
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>Software:</Text>
-            <Text style={styles.infoValue}>{deviceInfo.software}</Text>
-          </View>
-          <View style={styles.infoRow}>
-            <Text style={styles.infoLabel}>Hardware:</Text>
-            <Text style={styles.infoValue}>{deviceInfo.hardware}</Text>
-          </View>
-        </View>
-
-        {/* Advertising Control */}
-        <Text style={styles.sectionTitle}>Advertising Control</Text>
-
-        <TouchableOpacity
-          style={[
-            styles.button,
-            isAdvertising ? styles.buttonActive : styles.buttonPrimary,
-          ]}
-          onPress={toggleAdvertising}>
-          <Text style={styles.buttonText}>
-            {isAdvertising ? 'Stop Advertising' : 'Start Advertising'}
-          </Text>
-        </TouchableOpacity>
-
-        {/* Battery Simulation */}
-        <Text style={styles.sectionTitle}>Battery Simulation</Text>
-
-        <View style={styles.buttonRow}>
-          <TouchableOpacity
-            style={[styles.button, styles.buttonSmall, styles.buttonWarning]}
-            onPress={simulateBatteryDrain}>
-            <Text style={styles.buttonText}>Drain -10%</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.button, styles.buttonSmall, styles.buttonSuccess]}
-            onPress={resetBattery}>
-            <Text style={styles.buttonText}>Reset 100%</Text>
-          </TouchableOpacity>
-        </View>
-
-        {/* Event Log */}
-        <Text style={styles.sectionTitle}>Event Log</Text>
-        <View style={styles.logContainer}>
-          {eventLog.length === 0 ? (
-            <Text style={styles.logEmpty}>No events yet</Text>
-          ) : (
-            eventLog.map((log, index) => (
-              <Text key={index} style={styles.logText}>
-                {log}
-              </Text>
-            ))
-          )}
-        </View>
-
-        <View style={styles.infoBox}>
-          <Text style={styles.infoTitle}>Nasıl Kullanılır</Text>
-          <Text style={styles.infoText}>
-            1. "Start Advertising" butonuna basın{'\n'}
-            2. Client uygulamanızdan bu cihazı tarayın{'\n'}
-            3. Cihaz adı: {deviceInfo.deviceName}{'\n'}
-            4. Client bağlandığında durum otomatik güncellenecek{'\n'}
-            5. Client bağlantısı koptuğunda otomatik tekrar yayın başlar{'\n'}
-            6. Batarya butonları ile batarya seviyesini simüle edebilirsiniz
-          </Text>
-        </View>
-      </ScrollView>
-    </SafeAreaView>
+      {isConnected ? (
+        <ConnectedScreen
+          deviceInfo={deviceInfo}
+          batteryLevel={batteryLevel}
+          lightStatus={lightStatus}
+          tiltStatus={tiltStatus}
+          sessionActive={sessionActive}
+          buzzerMuted={buzzerMuted}
+          eventLog={eventLog}
+          onSimulateBatteryDrain={simulateBatteryDrain}
+          onResetBattery={resetBattery}
+          onUpdateLight={handleUpdateLight}
+          onUpdateTilt={handleUpdateTilt}
+          onStartSessionTick={handleStartSessionTick}
+          onStopSessionTick={handleStopSessionTick}
+          onSendSingleSessionTick={handleSendSingleSessionTick}
+          onStartTiltStream={handleStartTiltStream}
+          onStopTiltStream={handleStopTiltStream}
+          onSendDebugMessage={handleSendDebugMessage}
+        />
+      ) : (
+        <AdvertisingScreen
+          isAdvertising={isAdvertising}
+          isWaitingForClient={isWaitingForClient}
+          deviceInfo={deviceInfo}
+          batteryLevel={batteryLevel}
+          eventLog={eventLog}
+          onToggleAdvertising={toggleAdvertising}
+          onSimulateBatteryDrain={simulateBatteryDrain}
+          onResetBattery={resetBattery}
+        />
+      )}
+    </View>
   );
 }
 

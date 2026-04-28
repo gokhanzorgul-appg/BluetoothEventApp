@@ -7,6 +7,7 @@ import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.os.ParcelUuid
+import android.util.Base64
 import com.facebook.react.bridge.*
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.util.*
@@ -30,6 +31,10 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
     
     private val subscribedDevices = mutableSetOf<BluetoothDevice>()
     
+    /** PDF §13 read blob (16 bytes); updated by keyed writes */
+    private val deviceConfigBlob = ByteArray(16)
+    private val sessionSummaryBlob = ByteArray(32)
+    
     // UUIDs
     companion object {
         private val CONTROL_SERVICE_UUID = UUID.fromString("5a68a1ce-576d-4c22-97ae-ea4fce3cdeab")
@@ -41,6 +46,7 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
         private val LIGHT_COMMAND_UUID = UUID.fromString("c434a138-ed2c-4c27-a479-c678ef511af8")
         private val SESSION_CONTROL_UUID = UUID.fromString("edee3136-43c1-4e76-9c21-7b88996cf1a3")
         private val EVENT_MARKER_UUID = UUID.fromString("5b0197f6-7ea4-4a3b-ae85-847dd004aa79")
+        private val DEVICE_CONFIG_UUID = UUID.fromString("a1b2c3d4-e5f6-7890-abcd-ef1234567890")
         
         // Telemetry Characteristics
         private val LIGHT_STATUS_UUID = UUID.fromString("55ef8434-2605-4ec1-b0d7-7f7567034501")
@@ -63,6 +69,18 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
         bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         bluetoothAdapter = bluetoothManager?.adapter
         bluetoothLeAdvertiser = bluetoothAdapter?.bluetoothLeAdvertiser
+        
+        deviceConfigBlob.fill(0)
+        deviceConfigBlob[2] = 10
+        deviceConfigBlob[4] = 5
+        
+        // Initialize session summary blob (PDF §15: 32 bytes)
+        sessionSummaryBlob.fill(0)
+        val bootCount = (1..100).random()
+        sessionSummaryBlob[0] = (bootCount and 0xFF).toByte()
+        sessionSummaryBlob[1] = ((bootCount shr 8) and 0xFF).toByte()
+        sessionSummaryBlob[2] = ((bootCount shr 16) and 0xFF).toByte()
+        sessionSummaryBlob[3] = ((bootCount shr 24) and 0xFF).toByte()
     }
     
     override fun getName(): String {
@@ -141,7 +159,11 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
                 return
             }
             
-            val data = value.toByteArray(Charsets.UTF_8)
+            val data = try {
+                Base64.decode(value, Base64.DEFAULT)
+            } catch (_: IllegalArgumentException) {
+                value.toByteArray(Charsets.UTF_8)
+            }
             characteristic.value = data
             
             // Notify subscribed devices
@@ -158,6 +180,29 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
             promise.resolve(result)
         } catch (e: Exception) {
             promise.reject("E_UPDATE", "Failed to update characteristic: ${e.message}")
+        }
+    }
+    
+    /** PDF §13 keyed writes */
+    private fun applyDeviceConfigWrite(raw: ByteArray) {
+        if (raw.size < 2) return
+        when (raw[0].toInt() and 0xFF) {
+            0x01 -> {
+                deviceConfigBlob[0] = if (raw[1].toInt() != 0) 1 else 0
+            }
+            0x02 -> {
+                if (raw.size < 4) return
+                deviceConfigBlob[1] = raw[1]
+                deviceConfigBlob[2] = raw[2]
+                deviceConfigBlob[3] = if (raw[3].toInt() != 0) 1 else 0
+            }
+            0x03 -> {
+                if (raw.size < 3) return
+                var mins = (raw[1].toInt() and 0xFF) or ((raw[2].toInt() and 0xFF) shl 8)
+                if (mins == 0) mins = 5
+                deviceConfigBlob[4] = (mins and 0xFF).toByte()
+                deviceConfigBlob[5] = ((mins shr 8) and 0xFF).toByte()
+            }
         }
     }
     
@@ -211,10 +256,18 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
         )
         eventMarkerChar.addDescriptor(createClientConfigDescriptor())
         
+        val deviceConfigChar = BluetoothGattCharacteristic(
+            DEVICE_CONFIG_UUID,
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE,
+            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE
+        )
+        deviceConfigChar.value = deviceConfigBlob.copyOf()
+        
         controlService.addCharacteristic(powerCommandChar)
         controlService.addCharacteristic(lightCommandChar)
         controlService.addCharacteristic(sessionControlChar)
         controlService.addCharacteristic(eventMarkerChar)
+        controlService.addCharacteristic(deviceConfigChar)
         
         // Telemetry Service
         telemetryService = BluetoothGattService(
@@ -330,6 +383,53 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
             event.putString("characteristicUUID", characteristic?.uuid.toString())
             sendEvent("onReadRequest", event)
             
+            if (characteristic?.uuid == DEVICE_CONFIG_UUID) {
+                val blob = deviceConfigBlob
+                if (offset > blob.size) {
+                    bluetoothGattServer?.sendResponse(
+                        device,
+                        requestId,
+                        BluetoothGatt.GATT_INVALID_OFFSET,
+                        offset,
+                        null
+                    )
+                    return
+                }
+                val slice = blob.copyOfRange(offset, blob.size)
+                bluetoothGattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_SUCCESS,
+                    offset,
+                    slice
+                )
+                return
+            }
+            
+            // PDF §15 Session Summary
+            if (characteristic?.uuid == SESSION_SUMMARY_UUID) {
+                val blob = sessionSummaryBlob
+                if (offset > blob.size) {
+                    bluetoothGattServer?.sendResponse(
+                        device,
+                        requestId,
+                        BluetoothGatt.GATT_INVALID_OFFSET,
+                        offset,
+                        null
+                    )
+                    return
+                }
+                val slice = blob.copyOfRange(offset, blob.size)
+                bluetoothGattServer?.sendResponse(
+                    device,
+                    requestId,
+                    BluetoothGatt.GATT_SUCCESS,
+                    offset,
+                    slice
+                )
+                return
+            }
+            
             bluetoothGattServer?.sendResponse(
                 device,
                 requestId,
@@ -350,7 +450,13 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
         ) {
             val event = Arguments.createMap()
             event.putString("characteristicUUID", characteristic?.uuid.toString())
-            event.putString("value", value?.let { String(it, Charsets.UTF_8) } ?: "")
+            event.putString("value", value?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: "")
+            
+            if (characteristic?.uuid == DEVICE_CONFIG_UUID && value != null && offset == 0) {
+                applyDeviceConfigWrite(value)
+                characteristic.value = deviceConfigBlob.copyOf()
+            }
+            
             sendEvent("onWriteRequest", event)
             
             if (responseNeeded) {
