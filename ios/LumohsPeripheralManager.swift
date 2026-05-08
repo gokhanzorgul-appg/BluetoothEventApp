@@ -25,12 +25,16 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
   private var lightCommandChar: CBMutableCharacteristic!
   private var sessionControlChar: CBMutableCharacteristic!
   private var eventMarkerChar: CBMutableCharacteristic!
+  private var adminCommandChar: CBMutableCharacteristic!
+  private var deviceConfigChar: CBMutableCharacteristic!
   
   // Telemetry Characteristics
   private var lightStatusChar: CBMutableCharacteristic!
   private var sessionTickChar: CBMutableCharacteristic!
   private var sessionSummaryChar: CBMutableCharacteristic!
   private var eventLogChar: CBMutableCharacteristic!
+  private var tiltStatusChar: CBMutableCharacteristic!
+  private var debugTxChar: CBMutableCharacteristic!
   
   // Battery Characteristic
   private var batteryLevelChar: CBMutableCharacteristic!
@@ -161,6 +165,10 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       characteristic = sessionSummaryChar
     case "BFC16370-E2F1-460A-A774-89CF1A8EBB94":
       characteristic = eventLogChar
+    case "E4B5C6D7-8F9A-0B1C-2D3E-4F5A6B7C8D9E":
+      characteristic = tiltStatusChar
+    case "D3A2F5E8-7B4C-4F1A-9E6D-8C2B1A0F3E5D":
+      characteristic = debugTxChar
     case "5B0197F6-7EA4-4A3B-AE85-847DD004AA79":
       characteristic = eventMarkerChar
     case "00002A19-0000-1000-8000-00805F9B34FB":
@@ -275,7 +283,7 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     
     // PDF §13 Device Config — always return 16-byte packed blob (even if characteristic.value is nil)
     if request.characteristic.uuid == CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890") {
-      let blob = buildDeviceConfigReadBlob()
+      let blob = request.characteristic.value ?? buildDeviceConfigReadBlob()
       let offset = request.offset
       if offset > blob.count {
         peripheralManager.respond(to: request, withResult: .invalidOffset)
@@ -288,7 +296,7 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     
     // PDF §15 Session Summary — always return 32-byte packed blob (even if characteristic.value is nil)
     if request.characteristic.uuid == CBUUID(string: "37D7A1C2-759A-4876-B280-F816A8C0F7BE") {
-      let blob = buildSessionSummaryReadBlob()
+      let blob = request.characteristic.value ?? buildSessionSummaryReadBlob()
       let offset = request.offset
       if offset > blob.count {
         peripheralManager.respond(to: request, withResult: .invalidOffset)
@@ -315,6 +323,7 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       // Handle Device Config writes (PDF §13)
       if request.characteristic.uuid == CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890") {
         applyDeviceConfigWrite(value)
+        deviceConfigChar.value = nil
       }
       
       // Handle Session Control writes to update session summary state
@@ -397,12 +406,28 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       value: nil,
       permissions: [.readable]
     )
+
+    adminCommandChar = CBMutableCharacteristic(
+      type: CBUUID(string: "A3A7C96D-4379-4DA4-88D3-A4BCD20AD091"),
+      properties: [.write],
+      value: nil,
+      permissions: [.writeable]
+    )
+
+    deviceConfigChar = CBMutableCharacteristic(
+      type: CBUUID(string: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890"),
+      properties: [.write, .read],
+      value: nil,
+      permissions: [.writeable, .readable]
+    )
     
     controlService.characteristics = [
       powerCommandChar,
       lightCommandChar,
       sessionControlChar,
-      eventMarkerChar
+      eventMarkerChar,
+      adminCommandChar,
+      deviceConfigChar
     ]
     
     // Lumohs Telemetry Service
@@ -438,12 +463,28 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       value: nil,
       permissions: [.readable]
     )
+
+    tiltStatusChar = CBMutableCharacteristic(
+      type: CBUUID(string: "E4B5C6D7-8F9A-0B1C-2D3E-4F5A6B7C8D9E"),
+      properties: [.notify, .read],
+      value: nil,
+      permissions: [.readable]
+    )
+
+    debugTxChar = CBMutableCharacteristic(
+      type: CBUUID(string: "D3A2F5E8-7B4C-4F1A-9E6D-8C2B1A0F3E5D"),
+      properties: [.notify],
+      value: nil,
+      permissions: [.readable]
+    )
     
     telemetryService.characteristics = [
       lightStatusChar,
       sessionTickChar,
       sessionSummaryChar,
-      eventLogChar
+      eventLogChar,
+      tiltStatusChar,
+      debugTxChar
     ]
     
     // Add services to peripheral manager

@@ -3,20 +3,72 @@
  * Manages BLE Peripheral functionality for Lumohs device simulation
  */
 
-import { NativeEventEmitter, NativeModules, Platform } from 'react-native';
 import {
   GATT_SERVICES,
   CONTROL_CHARACTERISTICS,
   TELEMETRY_CHARACTERISTICS,
   BATTERY_CHARACTERISTICS,
-  DEVICE_INFO_CHARACTERISTICS,
   DEVICE_INFO_VALUES,
   DEVICE_NAME_PREFIX,
-  SessionSummary,
   EventLogEntry,
-  SessionTick,
 } from '../constants/LumohsGATT';
 import nativeLumohsPeripheral from './NativeLumohsPeripheral';
+
+declare const atob: (data: string) => string;
+declare const btoa: (data: string) => string;
+
+let AsyncStorageModule: { getItem: Function; setItem: Function; removeItem: Function } | null = null;
+try {
+  // Optional dependency: if available, simulator behaves like real device persistence.
+  const maybeStorage = require('@react-native-async-storage/async-storage');
+  AsyncStorageModule = maybeStorage?.default ?? maybeStorage;
+} catch {
+  AsyncStorageModule = null;
+}
+
+const FLASH_CAPACITY_PAGES = 1904;
+const STORAGE_KEY = '@lumohs/simulated_flash_v1';
+
+type PersistedFlashState = {
+  bootCount: number;
+  pagesWritten: number;
+  pagesUnsynced: number;
+  currentSessionId: number;
+  lastSessionDurationMs: number;
+  lastSessionEpoch: number;
+  unsyncedPageBase64: string[];
+};
+
+let inMemoryFallbackState: PersistedFlashState | null = null;
+type TimerHandle = ReturnType<typeof setTimeout>;
+
+const hasLocalStorage = (): boolean => {
+  try {
+    return typeof globalThis !== 'undefined' && !!(globalThis as any).localStorage;
+  } catch {
+    return false;
+  }
+};
+
+const readLocalStorageState = (): PersistedFlashState | null => {
+  if (!hasLocalStorage()) return null;
+  try {
+    const value = (globalThis as any).localStorage.getItem(STORAGE_KEY);
+    return value ? (JSON.parse(value) as PersistedFlashState) : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeLocalStorageState = (state: PersistedFlashState): boolean => {
+  if (!hasLocalStorage()) return false;
+  try {
+    (globalThis as any).localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 // Binary buffer helpers (React Native compatible)
 const createBuffer = (size: number): Uint8Array => new Uint8Array(size);
@@ -53,6 +105,41 @@ const bufferToBase64 = (buffer: Uint8Array): string => {
   return btoa(binString);
 };
 
+const base64ToBuffer = (base64Value: string): Uint8Array => {
+  const binary = atob(base64Value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+};
+
+// ============================================================================
+// CRC32 (zlib/Ethernet, polynomial 0xEDB88320)
+// ============================================================================
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+const crc32 = (buffer: Uint8Array, start = 0, endExclusive = buffer.length): number => {
+  let crc = 0xffffffff;
+  for (let i = start; i < endExclusive; i++) {
+    crc = CRC32_TABLE[(crc ^ buffer[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+};
+
+const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
 const isBuffer = (obj: any): obj is Uint8Array => {
   return obj instanceof Uint8Array;
 };
@@ -67,11 +154,17 @@ class LumohsPeripheralService {
   private sessionStartEpoch: number = 0;
   private eventLog: EventLogEntry[] = [];
   private lightStatus: number = 0x0000; // All LEDs off by default
-  private sessionInterval: NodeJS.Timeout | null = null;
-  private reconnectTimeout: NodeJS.Timeout | null = null;
+  private sessionInterval: TimerHandle | null = null;
+  private reconnectTimeout: TimerHandle | null = null;
   private bootCount: number = 0;
   private pagesWritten: number = 0;
   private pagesUnsynced: number = 0;
+  private lastSessionDurationMs: number = 0;
+
+  private flashPages: Uint8Array[] = [];
+  private syncInProgress: boolean = false;
+  private syncChunkSize: number = 244; // MTU 247 => 244B payload
+  private storageReady: boolean = false;
 
   // Event listeners for characteristic updates
   private listeners: Map<string, Set<(data: any) => void>> = new Map();
@@ -87,6 +180,84 @@ class LumohsPeripheralService {
     
     // Setup native event listeners
     this.setupNativeListeners();
+    void this.loadPersistedFlashState();
+  }
+
+  private buildPersistedState = (): PersistedFlashState => ({
+    bootCount: this.bootCount >>> 0,
+    pagesWritten: this.pagesWritten >>> 0,
+    pagesUnsynced: this.pagesUnsynced >>> 0,
+    currentSessionId: this.currentSessionId >>> 0,
+    lastSessionDurationMs: this.lastSessionDurationMs >>> 0,
+    lastSessionEpoch: this.sessionStartEpoch >>> 0,
+    unsyncedPageBase64: this.flashPages.map(bufferToBase64),
+  });
+
+  private async savePersistedFlashState(): Promise<void> {
+    const state = this.buildPersistedState();
+    if (AsyncStorageModule) {
+      try {
+        await AsyncStorageModule.setItem(STORAGE_KEY, JSON.stringify(state));
+        return;
+      } catch (error) {
+        // Native module may be unavailable at runtime; disable and fallback.
+        console.warn('[DEVICE_EVENT] AsyncStorage setItem failed, falling back:', error);
+        AsyncStorageModule = null;
+      }
+    }
+    if (!writeLocalStorageState(state)) {
+      inMemoryFallbackState = state;
+    }
+  }
+
+  private async loadPersistedFlashState(): Promise<void> {
+    try {
+      let raw: string | null = null;
+      if (AsyncStorageModule) {
+        try {
+          raw = await AsyncStorageModule.getItem(STORAGE_KEY);
+        } catch (error) {
+          console.warn('[DEVICE_EVENT] AsyncStorage getItem failed, falling back:', error);
+          AsyncStorageModule = null;
+        }
+      }
+      if (!raw) {
+        const localState = readLocalStorageState();
+        if (localState) {
+          raw = JSON.stringify(localState);
+        } else if (inMemoryFallbackState) {
+          raw = JSON.stringify(inMemoryFallbackState);
+        }
+      }
+      if (!raw) {
+        this.storageReady = true;
+        return;
+      }
+
+      const state = JSON.parse(raw) as PersistedFlashState;
+      this.bootCount = (state.bootCount ?? this.bootCount) >>> 0;
+      this.pagesWritten = (state.pagesWritten ?? 0) >>> 0;
+      this.pagesUnsynced = (state.pagesUnsynced ?? 0) >>> 0;
+      this.currentSessionId = (state.currentSessionId ?? 0) >>> 0;
+      this.lastSessionDurationMs = (state.lastSessionDurationMs ?? 0) >>> 0;
+      this.sessionStartEpoch = (state.lastSessionEpoch ?? 0) >>> 0;
+      this.flashPages = Array.isArray(state.unsyncedPageBase64)
+        ? state.unsyncedPageBase64.map(base64ToBuffer)
+        : [];
+
+      // Keep derived fields coherent
+      this.pagesUnsynced = this.flashPages.length;
+      this.updateSessionSummaryCharacteristic();
+      this.storageReady = true;
+      console.log('[DEVICE_EVENT] Persisted flash state loaded:', {
+        pagesWritten: this.pagesWritten,
+        pagesUnsynced: this.pagesUnsynced,
+        restoredPages: this.flashPages.length,
+      });
+    } catch (error) {
+      this.storageReady = true;
+      console.warn('[DEVICE_EVENT] Failed to load persisted flash state:', error);
+    }
   }
 
   /**
@@ -261,8 +432,8 @@ class LumohsPeripheralService {
     writeInt8(buffer, accelZ, 13);
     writeUInt8(buffer, (this.lightStatus >> 8) & 0xFF, 14); // LED color
     writeUInt8(buffer, motionFlag, 15);
-    writeUInt16LE(buffer, 0, 16); // pages_written
-    writeUInt16LE(buffer, 0, 18); // pages_unsynced
+    writeUInt16LE(buffer, this.pagesWritten, 16); // pages_written
+    writeUInt16LE(buffer, this.pagesUnsynced, 18); // pages_unsynced
     // bytes 20-31: reserved (zeros)
     
     console.log(`[DEVICE_EVENT] Session Tick: sid=${this.currentSessionId} elapsed=${elapsed}ms battery=${this.batteryLevel}% tilt=${tiltDeg.toFixed(1)}°`);
@@ -281,6 +452,7 @@ class LumohsPeripheralService {
     }
     
     const duration = Date.now() - this.sessionStartTime;
+    this.lastSessionDurationMs = duration;
     
     console.log('[DEVICE_EVENT] ═══════════════════════════════════════');
     console.log('[DEVICE_EVENT] SESSION END');
@@ -300,9 +472,16 @@ class LumohsPeripheralService {
     console.log('[DEVICE_EVENT] ═══════════════════════════════════════');
     
     this.addEventLog('SESSION_END', this.currentSessionId);
+
+    // Build synthetic flash pages for this session and mark as unsynced
+    const pages = this.buildSyntheticFlashPages(duration, endReason);
+    this.flashPages = pages;
+    this.pagesWritten += pages.length;
+    this.pagesUnsynced = pages.length;
     
     // Update Session Summary characteristic (32-byte binary)
     this.updateSessionSummaryCharacteristic();
+    void this.savePersistedFlashState();
     
     this.emit('sessionEnded', {
       session_id: this.currentSessionId,
@@ -331,11 +510,14 @@ class LumohsPeripheralService {
   private updateSessionSummaryCharacteristic(): void {
     const buffer = createBuffer(32);
     const sessionState = this.sessionInterval ? 2 : 0; // 0=IDLE, 2=ACTIVE
-    const durationMs = this.sessionInterval ? Date.now() - this.sessionStartTime : 0;
+    const durationMs = this.sessionInterval
+      ? Date.now() - this.sessionStartTime
+      : this.lastSessionDurationMs;
+    const pagesAvailable = Math.max(0, FLASH_CAPACITY_PAGES - this.flashPages.length);
     
     writeUInt32LE(buffer, this.bootCount, 0);
     writeUInt16LE(buffer, this.pagesWritten, 4);
-    writeUInt16LE(buffer, 1904 - this.pagesWritten, 6); // pages_available (total ~1904)
+    writeUInt16LE(buffer, pagesAvailable, 6); // pages_available
     writeUInt16LE(buffer, this.pagesUnsynced, 8);
     writeUInt8(buffer, sessionState, 10);
     writeUInt32LE(buffer, this.currentSessionId, 11);
@@ -391,11 +573,8 @@ class LumohsPeripheralService {
     writeInt16LE(buffer, tiltDegX10, 0);
     writeUInt8(buffer, inRange ? 1 : 0, 2);
     
-    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.TILT_STATUS, {
-      tilt_deg: tiltDeg,
-      tilt_deg_x10: tiltDegX10,
-      in_range: inRange,
-    });
+    // PDF §14: 3 bytes binary [tilt_deg_x10 LE, in_range]
+    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.TILT_STATUS, buffer);
     
     this.emit('tiltUpdated', { tiltDeg, inRange });
   }
@@ -420,7 +599,7 @@ class LumohsPeripheralService {
   /**
    * Start tilt stream (2Hz)
    */
-  private tiltStreamInterval: NodeJS.Timeout | null = null;
+  private tiltStreamInterval: TimerHandle | null = null;
   private currentTiltDeg: number = 45.0;
   
   startTiltStream(): void {
@@ -454,10 +633,13 @@ class LumohsPeripheralService {
   sendDebugMessage(message: string): void {
     console.log(`[DEVICE_EVENT] Debug TX: ${message}`);
     
-    this.notifyCharacteristic(CONTROL_CHARACTERISTICS.DEBUG_TX, {
-      message,
-      timestamp: Date.now(),
-    });
+    // PDF §17: ASCII text notifications (up to MTU-3)
+    const bytes = new Uint8Array(message.length);
+    for (let i = 0; i < message.length; i++) {
+      bytes[i] = message.charCodeAt(i) & 0xff;
+    }
+
+    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.DEBUG_TX, bytes);
   }
 
   /**
@@ -506,9 +688,171 @@ class LumohsPeripheralService {
     };
     
     this.eventLog.push(entry);
-    
-    // Notify Event Log characteristic
-    this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.EVENT_LOG, entry);
+    // NOTE: EVENT_LOG shares UUID with DATA_SYNC in spec.
+    // To avoid corrupting DATA_SYNC stream, do NOT notify JSON payloads on that UUID.
+  }
+
+  /**
+   * Build PDF §11 512B pages with TLV payload (synthetic)
+   */
+  private buildSyntheticFlashPages(durationMs: number, endReason: number): Uint8Array[] {
+    const sessionId = this.currentSessionId >>> 0;
+    const epoch = this.sessionStartEpoch >>> 0;
+
+    const makePage = (pageSeq: number, tlvPayload: Uint8Array, bytesUsed: number, isLast: boolean): Uint8Array => {
+      const page = createBuffer(512);
+      // magic "NANO" (LE uint32 = 0x4F4E414E)
+      writeUInt32LE(page, 0x4F4E414E, 0);
+      writeUInt32LE(page, sessionId, 4);
+      writeUInt32LE(page, pageSeq >>> 0, 8);
+      writeUInt32LE(page, epoch, 12);
+
+      // payload 16..499 (484B)
+      for (let i = 0; i < Math.min(484, tlvPayload.length); i++) {
+        page[16 + i] = tlvPayload[i];
+      }
+
+      // bytes_used at 504 (payload bytes count)
+      writeUInt16LE(page, bytesUsed, 504);
+
+      // flags at 506
+      writeUInt16LE(page, isLast ? 0x0001 : 0x0000, 506);
+
+      // crc32 over 0..499 written at 500
+      const c = crc32(page, 0, 500);
+      writeUInt32LE(page, c, 500);
+
+      return page;
+    };
+
+    const records: Uint8Array[] = [];
+
+    const makeRecord = (type: number, payload: Uint8Array): Uint8Array => {
+      const rec = createBuffer(2 + payload.length);
+      writeUInt8(rec, type, 0);
+      writeUInt8(rec, payload.length, 1);
+      rec.set(payload, 2);
+      return rec;
+    };
+
+    // LED record at start (0x02, len 6)
+    {
+      const d = createBuffer(6);
+      writeUInt16LE(d, 0, 0); // delta_ms
+      writeUInt8(d, 0xff, 2);
+      writeUInt8(d, 0x00, 3);
+      writeUInt8(d, 0x00, 4);
+      writeUInt8(d, 0xcc, 5);
+      records.push(makeRecord(0x02, d));
+    }
+
+    // ACCEL records at 10Hz (0x01, len 8)
+    const sampleCount = Math.max(1, Math.floor(Math.max(durationMs, 100) / 100));
+    const cappedSampleCount = Math.min(sampleCount, 480); // keep reasonable payload size
+    for (let i = 0; i < cappedSampleCount; i++) {
+      const d = createBuffer(8);
+      const deltaMs = Math.min(65535, i * 100);
+      writeUInt16LE(d, deltaMs, 0);
+      const ax = Math.round((Math.random() - 0.5) * 64);
+      const ay = Math.round((Math.random() - 0.5) * 64);
+      const az = -64 + Math.round(Math.random() * 16);
+      writeInt8(d, ax, 2);
+      writeInt8(d, ay, 3);
+      writeInt8(d, az, 4);
+      const rmsX10 = Math.min(255, Math.round(Math.sqrt(ax * ax + ay * ay + az * az) / 6.4));
+      writeUInt8(d, rmsX10, 5);
+      records.push(makeRecord(0x01, d));
+    }
+
+    // BATTERY record (0x05, len 4)
+    {
+      const d = createBuffer(4);
+      writeUInt16LE(d, Math.min(65535, durationMs), 0);
+      writeUInt8(d, this.batteryLevel, 2);
+      writeInt8(d, 25, 3);
+      records.push(makeRecord(0x05, d));
+    }
+
+    // SESSION_END record (0xFF, len 5)
+    {
+      const d = createBuffer(5);
+      writeUInt32LE(d, durationMs >>> 0, 0);
+      writeUInt8(d, endReason & 0xff, 4);
+      records.push(makeRecord(0xff, d));
+    }
+
+    // Pack records into 484B payload pages
+    const pages: Uint8Array[] = [];
+    let pagePayload = createBuffer(484);
+    let pageUsed = 0;
+    let pageSeq = 1;
+
+    const flushPage = (isLast: boolean) => {
+      pages.push(makePage(pageSeq, pagePayload, pageUsed, isLast));
+      pageSeq += 1;
+      pagePayload = createBuffer(484);
+      pageUsed = 0;
+    };
+
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (pageUsed + record.length > 484) {
+        flushPage(false);
+      }
+      pagePayload.set(record, pageUsed);
+      pageUsed += record.length;
+    }
+
+    flushPage(true);
+    return pages;
+  }
+
+  private async sendSyncStream(): Promise<void> {
+    if (this.syncInProgress) return;
+    if (!this.storageReady) {
+      await this.loadPersistedFlashState();
+    }
+    this.syncInProgress = true;
+
+    try {
+      const pending = this.pagesUnsynced;
+      console.log('[DEVICE_EVENT] SYNC_REQUEST received. pendingPages=', pending);
+
+      if (pending <= 0 || this.flashPages.length === 0) {
+        const done = createBuffer(1);
+        writeUInt8(done, 0xff, 0);
+        this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.DATA_SYNC, done);
+        return;
+      }
+
+      // Header: [0x00, pending_lo, pending_hi]
+      const header = createBuffer(3);
+      writeUInt8(header, 0x00, 0);
+      writeUInt16LE(header, pending, 1);
+      this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.DATA_SYNC, header);
+      await delay(10);
+
+      // Stream each 512B page in chunks
+      for (let i = 0; i < this.flashPages.length; i++) {
+        const page = this.flashPages[i];
+        let offset = 0;
+        while (offset < page.length) {
+          const end = Math.min(page.length, offset + this.syncChunkSize);
+          const chunk = page.slice(offset, end);
+          this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.DATA_SYNC, chunk);
+          offset = end;
+          await delay(10);
+        }
+      }
+
+      // Done marker 0xFF
+      const done = createBuffer(1);
+      writeUInt8(done, 0xff, 0);
+      this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.DATA_SYNC, done);
+      void this.savePersistedFlashState();
+    } finally {
+      this.syncInProgress = false;
+    }
   }
 
   /**
@@ -708,6 +1052,32 @@ class LumohsPeripheralService {
           } else if (command === 0x02) { // Stop session
             console.log('[DEVICE_EVENT] Session STOP command from client');
             this.stopSession(0x02); // APP_CMD
+            this.emit('sessionCommand', { command });
+          } else if (command === 0x10) { // SYNC_REQUEST
+            console.log('[DEVICE_EVENT] SYNC_REQUEST (0x10) from client');
+            void this.sendSyncStream();
+            this.emit('sessionCommand', { command });
+          } else if (command === 0x11) { // SYNC_ACK
+            if (bytes.length >= 5) {
+              const pageSeq =
+                bytes[1] | (bytes[2] << 8) | (bytes[3] << 16) | (bytes[4] << 24);
+              console.log('[DEVICE_EVENT] SYNC_ACK (0x11) from client:', { pageSeq });
+              // In this simulator we consider ACK as received; pagesUnsynced decremented if applicable
+              if (this.pagesUnsynced > 0) this.pagesUnsynced -= 1;
+              this.updateSessionSummaryCharacteristic();
+              void this.savePersistedFlashState();
+              this.emit('sessionCommand', { command, pageSeq });
+            }
+          } else if (command === 0x12) { // SYNC_ACK_COMPLETE
+            console.log('[DEVICE_EVENT] SYNC_ACK_COMPLETE (0x12) from client');
+            // Device clears synced session pages after app confirms safe persistence.
+            this.pagesUnsynced = 0;
+            this.flashPages = [];
+            this.currentSessionId = 0;
+            this.sessionStartEpoch = 0;
+            this.lastSessionDurationMs = 0;
+            this.updateSessionSummaryCharacteristic();
+            void this.savePersistedFlashState();
             this.emit('sessionCommand', { command });
           }
         }

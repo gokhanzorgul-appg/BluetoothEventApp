@@ -53,6 +53,8 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
         private val SESSION_TICK_UUID = UUID.fromString("da7546ea-2853-4c42-b87c-561d10cb0c02")
         private val SESSION_SUMMARY_UUID = UUID.fromString("37d7a1c2-759a-4876-b280-f816a8c0f7be")
         private val EVENT_LOG_UUID = UUID.fromString("bfc16370-e2f1-460a-a774-89cf1a8ebb94")
+        private val TILT_STATUS_UUID = UUID.fromString("e4b5c6d7-8f9a-0b1c-2d3e-4f5a6b7c8d9e")
+        private val DEBUG_TX_UUID = UUID.fromString("d3a2f5e8-7b4c-4f1a-9e6d-8c2b1a0f3e5d")
         
         // Battery Characteristic
         private val BATTERY_LEVEL_UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
@@ -302,11 +304,27 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
             BluetoothGattCharacteristic.PERMISSION_READ
         )
         eventLogChar.addDescriptor(createClientConfigDescriptor())
+
+        val tiltStatusChar = BluetoothGattCharacteristic(
+            TILT_STATUS_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+        tiltStatusChar.addDescriptor(createClientConfigDescriptor())
+
+        val debugTxChar = BluetoothGattCharacteristic(
+            DEBUG_TX_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_READ,
+            BluetoothGattCharacteristic.PERMISSION_READ
+        )
+        debugTxChar.addDescriptor(createClientConfigDescriptor())
         
         telemetryService.addCharacteristic(lightStatusChar)
         telemetryService.addCharacteristic(sessionTickChar)
         telemetryService.addCharacteristic(sessionSummaryChar)
         telemetryService.addCharacteristic(eventLogChar)
+        telemetryService.addCharacteristic(tiltStatusChar)
+        telemetryService.addCharacteristic(debugTxChar)
         
         // Add services
         bluetoothGattServer?.addService(batteryService)

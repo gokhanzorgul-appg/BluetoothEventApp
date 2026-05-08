@@ -4,18 +4,15 @@
  * @format
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   StatusBar,
   StyleSheet,
   View,
   Text,
-  TouchableOpacity,
   Alert,
-  ScrollView,
   Platform,
   PermissionsAndroid,
-  SafeAreaView
 } from 'react-native';
 import lumohsPeripheral from './src/services/LumohsPeripheralService';
 import ConnectedScreen from './src/screens/ConnectedScreen';
@@ -35,29 +32,14 @@ function App(): React.JSX.Element {
   const [isConnected, setIsConnected] = useState<boolean>(false);
   const [isWaitingForClient, setIsWaitingForClient] = useState<boolean>(false);
   const [batteryLevel, setBatteryLevel] = useState<number>(60);
-  const [deviceInfo, setDeviceInfo] = useState<SimDeviceInfo>(() => lumohsPeripheral.getDeviceInfo());
+  const [deviceInfo, _setDeviceInfo] = useState<SimDeviceInfo>(() => lumohsPeripheral.getDeviceInfo());
   const [eventLog, setEventLog] = useState<string[]>([]);
   const [lightStatus, setLightStatus] = useState({ color: 0, brightness: 0 });
   const [tiltStatus, setTiltStatus] = useState<{ tilt_deg: number; in_range: boolean } | null>(null);
   const [sessionActive, setSessionActive] = useState<boolean>(false);
   const [buzzerMuted, setBuzzerMuted] = useState<boolean>(false);
 
-  useEffect(() => {
-    console.log('[App] Initializing BLE Peripheral');
-    requestPermissions();
-    setupListeners();
-    
-    const deviceInfo = lumohsPeripheral.getDeviceInfo();
-    console.log('[App] Device ready:', deviceInfo.deviceName);
-    addLog(`Device ready: ${deviceInfo.deviceName}`);
-
-    return () => {
-      console.log('[App] Cleaning up...');
-      lumohsPeripheral.destroy();
-    };
-  }, []);
-
-  const requestPermissions = async () => {
+  const requestPermissions = useCallback(async () => {
     try {
       if (Platform.OS === 'android') {
         if (Platform.Version >= 31) {
@@ -82,9 +64,9 @@ function App(): React.JSX.Element {
       console.error('[App] Permission request error:', error);
       Alert.alert('Permission Error', String(error));
     }
-  };
+  }, []);
 
-  const setupListeners = () => {
+  const setupListeners = useCallback(() => {
     try {
       lumohsPeripheral.on('advertisingStarted', (data) => {
         console.log('[App] Advertising started:', data);
@@ -177,7 +159,22 @@ function App(): React.JSX.Element {
       console.error('[App] Setup listeners error:', error);
       throw error;
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    console.log('[App] Initializing BLE Peripheral');
+    void requestPermissions();
+    setupListeners();
+    
+    const info = lumohsPeripheral.getDeviceInfo();
+    console.log('[App] Device ready:', info.deviceName);
+    addLog(`Device ready: ${info.deviceName}`);
+
+    return () => {
+      console.log('[App] Cleaning up...');
+      lumohsPeripheral.destroy();
+    };
+  }, [requestPermissions, setupListeners]);
 
   const addLog = (message: string) => {
     const timestamp = new Date().toLocaleTimeString('tr-TR');
