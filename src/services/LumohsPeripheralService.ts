@@ -42,6 +42,12 @@ type PersistedFlashState = {
 let inMemoryFallbackState: PersistedFlashState | null = null;
 type TimerHandle = ReturnType<typeof setTimeout>;
 
+type LightTimelineEvent = {
+  deltaMs: number;
+  color: number;
+  brightness: number;
+};
+
 const hasLocalStorage = (): boolean => {
   try {
     return typeof globalThis !== 'undefined' && !!(globalThis as any).localStorage;
@@ -155,16 +161,20 @@ class LumohsPeripheralService {
   private eventLog: EventLogEntry[] = [];
   private lightStatus: number = 0x0000; // All LEDs off by default
   private sessionInterval: TimerHandle | null = null;
+  private sessionActivationTimeout: TimerHandle | null = null;
   private reconnectTimeout: TimerHandle | null = null;
   private bootCount: number = 0;
   private pagesWritten: number = 0;
   private pagesUnsynced: number = 0;
   private lastSessionDurationMs: number = 0;
+  private sessionState: number = 0; // 0=IDLE, 1=ARMED, 2=ACTIVE
 
   private flashPages: Uint8Array[] = [];
   private syncInProgress: boolean = false;
   private syncChunkSize: number = 244; // MTU 247 => 244B payload
   private storageReady: boolean = false;
+  private ackedPageSeqs: Set<number> = new Set();
+  private lightTimeline: LightTimelineEvent[] = [];
 
   // Event listeners for characteristic updates
   private listeners: Map<string, Set<(data: any) => void>> = new Map();
@@ -357,6 +367,7 @@ class LumohsPeripheralService {
     
     this.lightStatus = command;
     this.addEventLog('LIGHT_CHANGED', command);
+    this.recordLightTimelineEvent((command >> 8) & 0xff, command & 0xff);
     
     // Notify Light Status characteristic
     this.notifyCharacteristic(TELEMETRY_CHARACTERISTICS.LIGHT_STATUS, {
@@ -376,50 +387,80 @@ class LumohsPeripheralService {
    * Public method: Start Session (called from App.tsx or from BLE client)
    */
   startSession(sessionId?: number, epoch?: number): void {
+    if (this.sessionState !== 0) {
+      this.stopSession(0x02);
+    }
+
     this.currentSessionId = sessionId || this.currentSessionId + 1;
     this.sessionStartTime = Date.now();
     this.sessionStartEpoch = epoch || Math.floor(Date.now() / 1000);
     this.eventLog = [];
+    this.lightTimeline = [];
+    this.ackedPageSeqs.clear();
+    this.sessionState = 1;
+    this.lastSessionDurationMs = 0;
     
-    console.log('[DEVICE_EVENT] Session started:', {
+    console.log('[DEVICE_EVENT] Session armed:', {
       session_id: this.currentSessionId,
       epoch: this.sessionStartEpoch,
     });
     
     this.addEventLog('SESSION_START', this.currentSessionId);
     
-    // Start session tick notifications (every second)
     if (this.sessionInterval) {
       clearInterval(this.sessionInterval);
+      this.sessionInterval = null;
+    }
+    if (this.sessionActivationTimeout) {
+      clearTimeout(this.sessionActivationTimeout);
+      this.sessionActivationTimeout = null;
     }
     
+    this.updateSessionSummaryCharacteristic();
+
+    this.sessionActivationTimeout = setTimeout(() => {
+      this.activateSession();
+    }, 2000);
+    
+    this.notifyCharacteristic(CONTROL_CHARACTERISTICS.SESSION_CONTROL, {
+      status: 'armed',
+      session_id: this.currentSessionId,
+    });
+  }
+
+  private activateSession(): void {
+    if (this.sessionState !== 1) return;
+
+    this.sessionState = 2;
+    this.sessionActivationTimeout = null;
+    this.updateSessionSummaryCharacteristic();
+    console.log('[DEVICE_EVENT] Session active:', { session_id: this.currentSessionId });
+
     this.sessionInterval = setInterval(() => {
       this.sendSessionTick();
     }, 1000);
-    
-    this.notifyCharacteristic(CONTROL_CHARACTERISTICS.SESSION_CONTROL, {
-      status: 'started',
-      session_id: this.currentSessionId,
-    });
+
+    this.sendSessionTick();
   }
 
   /**
    * Send a single session tick notification (32 bytes binary)
    */
   sendSessionTick(): void {
+    if (this.sessionState !== 2) return;
+
     const elapsed = Date.now() - this.sessionStartTime;
     
-    // Simulate varying tilt
-    const tiltDeg = 40 + (Math.random() - 0.5) * 10;
+    // Simulate pickup and treatment motion after the v4 arming grace period.
+    const phase = elapsed / 1000;
+    const tiltDeg = 12 + Math.sin(phase * 1.6) * 8 + (Math.random() - 0.5) * 3;
     const tiltDegX10 = Math.round(tiltDeg * 10);
     
-    // Simulate motion
-    const motionFlag = Math.random() > 0.3 ? 1 : 0;
+    const motionFlag = elapsed > 2000 && Math.random() > 0.12 ? 1 : 0;
     
-    // Simulate accel (g * 64)
-    const accelX = Math.round((Math.random() - 0.5) * 64);
-    const accelY = Math.round((Math.random() - 0.5) * 64);
-    const accelZ = Math.round(-64 + Math.random() * 20);
+    const accelX = Math.round(Math.sin(phase * 2.1) * 22 + (Math.random() - 0.5) * 8);
+    const accelY = Math.round(Math.cos(phase * 1.7) * 16 + (Math.random() - 0.5) * 8);
+    const accelZ = Math.round(-64 + Math.sin(phase * 1.3) * 12 + (Math.random() - 0.5) * 6);
     
     // Build 32-byte binary buffer
     const buffer = createBuffer(32);
@@ -446,13 +487,22 @@ class LumohsPeripheralService {
    * Public method: Stop Session (called from App.tsx or from BLE client)
    */
   stopSession(endReason: number = 0x02): void {
+    if (this.sessionState === 0) {
+      return;
+    }
+
+    if (this.sessionActivationTimeout) {
+      clearTimeout(this.sessionActivationTimeout);
+      this.sessionActivationTimeout = null;
+    }
     if (this.sessionInterval) {
       clearInterval(this.sessionInterval);
       this.sessionInterval = null;
     }
     
-    const duration = Date.now() - this.sessionStartTime;
+    const duration = Math.max(0, Date.now() - this.sessionStartTime);
     this.lastSessionDurationMs = duration;
+    this.sessionState = 0;
     
     console.log('[DEVICE_EVENT] ═══════════════════════════════════════');
     console.log('[DEVICE_EVENT] SESSION END');
@@ -475,9 +525,9 @@ class LumohsPeripheralService {
 
     // Build synthetic flash pages for this session and mark as unsynced
     const pages = this.buildSyntheticFlashPages(duration, endReason);
-    this.flashPages = pages;
+    this.flashPages = [...this.flashPages, ...pages];
     this.pagesWritten += pages.length;
-    this.pagesUnsynced = pages.length;
+    this.pagesUnsynced = this.flashPages.length;
     
     // Update Session Summary characteristic (32-byte binary)
     this.updateSessionSummaryCharacteristic();
@@ -509,17 +559,16 @@ class LumohsPeripheralService {
    */
   private updateSessionSummaryCharacteristic(): void {
     const buffer = createBuffer(32);
-    const sessionState = this.sessionInterval ? 2 : 0; // 0=IDLE, 2=ACTIVE
-    const durationMs = this.sessionInterval
+    const durationMs = this.sessionState === 2
       ? Date.now() - this.sessionStartTime
       : this.lastSessionDurationMs;
-    const pagesAvailable = Math.max(0, FLASH_CAPACITY_PAGES - this.flashPages.length);
+    const pagesAvailable = Math.max(0, FLASH_CAPACITY_PAGES - this.pagesWritten);
     
     writeUInt32LE(buffer, this.bootCount, 0);
     writeUInt16LE(buffer, this.pagesWritten, 4);
     writeUInt16LE(buffer, pagesAvailable, 6); // pages_available
     writeUInt16LE(buffer, this.pagesUnsynced, 8);
-    writeUInt8(buffer, sessionState, 10);
+    writeUInt8(buffer, this.sessionState, 10);
     writeUInt32LE(buffer, this.currentSessionId, 11);
     writeUInt32LE(buffer, durationMs, 15);
     writeUInt8(buffer, 0, 19); // debug_mode off
@@ -585,6 +634,7 @@ class LumohsPeripheralService {
   updateLightStatus(color: number, brightness: number): void {
     console.log(`[DEVICE_EVENT] Light status updated: color=${color} brightness=${brightness}`);
     this.lightStatus = (color << 8) | brightness;
+    this.recordLightTimelineEvent(color, brightness);
     
     // Encode as 2-byte binary: [color, brightness]
     const buffer = createBuffer(2);
@@ -692,6 +742,16 @@ class LumohsPeripheralService {
     // To avoid corrupting DATA_SYNC stream, do NOT notify JSON payloads on that UUID.
   }
 
+  private recordLightTimelineEvent(color: number, brightness: number): void {
+    if (this.sessionState === 0 || this.sessionStartTime <= 0) return;
+
+    this.lightTimeline.push({
+      deltaMs: Math.max(0, Date.now() - this.sessionStartTime),
+      color,
+      brightness,
+    });
+  }
+
   /**
    * Build PDF §11 512B pages with TLV payload (synthetic)
    */
@@ -725,7 +785,7 @@ class LumohsPeripheralService {
       return page;
     };
 
-    const records: Uint8Array[] = [];
+    const records: Array<{ deltaMs: number; record: Uint8Array }> = [];
 
     const makeRecord = (type: number, payload: Uint8Array): Uint8Array => {
       const rec = createBuffer(2 + payload.length);
@@ -735,51 +795,70 @@ class LumohsPeripheralService {
       return rec;
     };
 
-    // LED record at start (0x02, len 6)
-    {
-      const d = createBuffer(6);
-      writeUInt16LE(d, 0, 0); // delta_ms
-      writeUInt8(d, 0xff, 2);
-      writeUInt8(d, 0x00, 3);
-      writeUInt8(d, 0x00, 4);
-      writeUInt8(d, 0xcc, 5);
-      records.push(makeRecord(0x02, d));
-    }
-
     // ACCEL records at 10Hz (0x01, len 8)
     const sampleCount = Math.max(1, Math.floor(Math.max(durationMs, 100) / 100));
-    const cappedSampleCount = Math.min(sampleCount, 480); // keep reasonable payload size
+    const cappedSampleCount = Math.min(sampleCount, 1200); // keeps simulator output practical while spanning pages
     for (let i = 0; i < cappedSampleCount; i++) {
       const d = createBuffer(8);
       const deltaMs = Math.min(65535, i * 100);
       writeUInt16LE(d, deltaMs, 0);
-      const ax = Math.round((Math.random() - 0.5) * 64);
-      const ay = Math.round((Math.random() - 0.5) * 64);
-      const az = -64 + Math.round(Math.random() * 16);
+      const phase = i / 10;
+      const ax = Math.round(Math.sin(phase * 2.1) * 22 + (Math.random() - 0.5) * 8);
+      const ay = Math.round(Math.cos(phase * 1.7) * 16 + (Math.random() - 0.5) * 8);
+      const az = Math.round(-64 + Math.sin(phase * 1.3) * 12 + (Math.random() - 0.5) * 6);
       writeInt8(d, ax, 2);
       writeInt8(d, ay, 3);
       writeInt8(d, az, 4);
       const rmsX10 = Math.min(255, Math.round(Math.sqrt(ax * ax + ay * ay + az * az) / 6.4));
       writeUInt8(d, rmsX10, 5);
-      records.push(makeRecord(0x01, d));
+      records.push({ deltaMs, record: makeRecord(0x01, d) });
     }
 
-    // BATTERY record (0x05, len 4)
-    {
+    // LED records (0x02, len 4): delta_ms + color_idx + brightness.
+    this.lightTimeline
+      .filter(event => event.deltaMs <= durationMs)
+      .forEach(event => {
+        const d = createBuffer(4);
+        const deltaMs = Math.min(65535, event.deltaMs);
+        writeUInt16LE(d, deltaMs, 0);
+        writeUInt8(d, event.color, 2);
+        writeUInt8(d, event.brightness, 3);
+        records.push({ deltaMs, record: makeRecord(0x02, d) });
+      });
+
+    // BATTERY records (0x05, len 4), roughly every 60 seconds plus one at session end.
+    const batteryRecordDeltas = new Set<number>([Math.min(65535, durationMs)]);
+    for (let deltaMs = 60000; deltaMs < durationMs; deltaMs += 60000) {
+      batteryRecordDeltas.add(Math.min(65535, deltaMs));
+    }
+    batteryRecordDeltas.forEach(deltaMs => {
       const d = createBuffer(4);
-      writeUInt16LE(d, Math.min(65535, durationMs), 0);
+      writeUInt16LE(d, deltaMs, 0);
       writeUInt8(d, this.batteryLevel, 2);
       writeInt8(d, 25, 3);
-      records.push(makeRecord(0x05, d));
-    }
+      records.push({ deltaMs, record: makeRecord(0x05, d) });
+    });
+
+    // BUTTON records (0x06, len 3) for simulated/user button events during session.
+    this.eventLog
+      .filter(event => event.event_type === 'BUTTON_PRESS')
+      .forEach(event => {
+        const d = createBuffer(3);
+        const deltaMs = Math.min(65535, event.timestamp_ms);
+        writeUInt16LE(d, deltaMs, 0);
+        writeUInt8(d, 0x01, 2);
+        records.push({ deltaMs, record: makeRecord(0x06, d) });
+      });
 
     // SESSION_END record (0xFF, len 5)
     {
       const d = createBuffer(5);
       writeUInt32LE(d, durationMs >>> 0, 0);
       writeUInt8(d, endReason & 0xff, 4);
-      records.push(makeRecord(0xff, d));
+      records.push({ deltaMs: durationMs, record: makeRecord(0xff, d) });
     }
+
+    records.sort((a, b) => a.deltaMs - b.deltaMs);
 
     // Pack records into 484B payload pages
     const pages: Uint8Array[] = [];
@@ -795,7 +874,7 @@ class LumohsPeripheralService {
     };
 
     for (let i = 0; i < records.length; i++) {
-      const record = records[i];
+      const record = records[i].record;
       if (pageUsed + record.length > 484) {
         flushPage(false);
       }
@@ -1062,8 +1141,11 @@ class LumohsPeripheralService {
               const pageSeq =
                 bytes[1] | (bytes[2] << 8) | (bytes[3] << 16) | (bytes[4] << 24);
               console.log('[DEVICE_EVENT] SYNC_ACK (0x11) from client:', { pageSeq });
-              // In this simulator we consider ACK as received; pagesUnsynced decremented if applicable
-              if (this.pagesUnsynced > 0) this.pagesUnsynced -= 1;
+              // Only count a page once; retransmitted/duplicate ACKs are common during testing.
+              if (!this.ackedPageSeqs.has(pageSeq)) {
+                this.ackedPageSeqs.add(pageSeq);
+                if (this.pagesUnsynced > 0) this.pagesUnsynced -= 1;
+              }
               this.updateSessionSummaryCharacteristic();
               void this.savePersistedFlashState();
               this.emit('sessionCommand', { command, pageSeq });
@@ -1076,6 +1158,7 @@ class LumohsPeripheralService {
             this.currentSessionId = 0;
             this.sessionStartEpoch = 0;
             this.lastSessionDurationMs = 0;
+            this.ackedPageSeqs.clear();
             this.updateSessionSummaryCharacteristic();
             void this.savePersistedFlashState();
             this.emit('sessionCommand', { command });
@@ -1170,6 +1253,11 @@ class LumohsPeripheralService {
     if (this.sessionInterval) {
       clearInterval(this.sessionInterval);
       this.sessionInterval = null;
+    }
+
+    if (this.sessionActivationTimeout) {
+      clearTimeout(this.sessionActivationTimeout);
+      this.sessionActivationTimeout = null;
     }
     
     if (this.tiltStreamInterval) {

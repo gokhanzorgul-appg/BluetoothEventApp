@@ -1,5 +1,5 @@
 /**
- * Lumohs BLE GATT Constants - PDF v3 Compliant
+ * Lumohs BLE GATT Constants - PDF v4 Compliant
  * Complete UUID reference for Lumohs handheld device
  */
 

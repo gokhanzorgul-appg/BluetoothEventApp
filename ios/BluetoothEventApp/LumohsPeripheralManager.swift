@@ -162,6 +162,7 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
       characteristic = sessionTickChar
     case "37D7A1C2-759A-4876-B280-F816A8C0F7BE":
       characteristic = sessionSummaryChar
+      applySessionSummaryBlob(data)
     case "BFC16370-E2F1-460A-A774-89CF1A8EBB94":
       characteristic = eventLogChar
     case "E4B5C6D7-8F9A-0B1C-2D3E-4F5A6B7C8D9E":
@@ -288,7 +289,7 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
           // Session START
           let sessionIdBytes = value.subdata(in: 1..<5)
           currentSessionId = sessionIdBytes.withUnsafeBytes { $0.load(as: UInt32.self) }
-          sessionState = 2 // ACTIVE
+          sessionState = 1 // ARMED; JS simulator promotes to ACTIVE and mirrors summary.
           sessionStartTimestamp = Date()
           sessionDurationMs = 0
         } else if command == 0x02 {
@@ -365,6 +366,32 @@ class LumohsPeripheralManager: RCTEventEmitter, CBPeripheralManagerDelegate {
     d[19] = 0
     // bytes 20-31: reserved (zeros)
     return d
+  }
+
+  /// Mirrors JS simulator's PDF §15 summary notifications into the native read blob state.
+  private func applySessionSummaryBlob(_ value: Data) {
+    guard value.count >= 32 else { return }
+    bootCount =
+      UInt32(value[0]) |
+      (UInt32(value[1]) << 8) |
+      (UInt32(value[2]) << 16) |
+      (UInt32(value[3]) << 24)
+    pagesWritten = UInt16(value[4]) | (UInt16(value[5]) << 8)
+    pagesUnsynced = UInt16(value[8]) | (UInt16(value[9]) << 8)
+    sessionState = value[10]
+    currentSessionId =
+      UInt32(value[11]) |
+      (UInt32(value[12]) << 8) |
+      (UInt32(value[13]) << 16) |
+      (UInt32(value[14]) << 24)
+    sessionDurationMs =
+      UInt32(value[15]) |
+      (UInt32(value[16]) << 8) |
+      (UInt32(value[17]) << 16) |
+      (UInt32(value[18]) << 24)
+    sessionStartTimestamp = sessionState == 2
+      ? Date().addingTimeInterval(-Double(sessionDurationMs) / 1000.0)
+      : nil
   }
   
   /// PDF §13 write format (keyed, min 2 bytes)

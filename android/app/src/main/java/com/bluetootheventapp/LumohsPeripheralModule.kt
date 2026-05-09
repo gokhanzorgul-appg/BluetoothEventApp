@@ -166,6 +166,9 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
             } catch (_: IllegalArgumentException) {
                 value.toByteArray(Charsets.UTF_8)
             }
+            if (characteristic.uuid == SESSION_SUMMARY_UUID) {
+                applySessionSummaryBlob(data)
+            }
             characteristic.value = data
             
             // Notify subscribed devices
@@ -206,6 +209,12 @@ class LumohsPeripheralModule(reactContext: ReactApplicationContext) :
                 deviceConfigBlob[5] = ((mins shr 8) and 0xFF).toByte()
             }
         }
+    }
+
+    /** Mirrors JS simulator's PDF §15 32-byte Session Summary into native read responses. */
+    private fun applySessionSummaryBlob(raw: ByteArray) {
+        if (raw.size < 32) return
+        raw.copyInto(sessionSummaryBlob, 0, 0, 32)
     }
     
     private fun setupGattServer() {
